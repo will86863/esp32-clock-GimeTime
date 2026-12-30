@@ -60,14 +60,36 @@ function appIconSVG(size = 512) {
 </svg>`
 }
 
-// 托盘图标：单色字形（深色主题用白色，浅色主题用深灰）
-function traySVG(size = 64, color = '#ffffff') {
-  const target = size * 0.86
+// 托盘图标：高对比度亮蓝圆角徽章 + 加粗纯白手柄（适配 Win11 浅色/深色任务栏与托盘折叠面板，杜绝浅底色发白看不清）
+function traySVG(size = 64) {
+  const pad = size <= 20 ? 0.4 : size <= 32 ? 0.75 : 1.5
+  const box = size - pad * 2
+  const rx = box * 0.24
+  // 小尺寸下放大手柄占比并加粗笔画，保证 16/20/24px 像素级清晰锐利
+  const glyphRatio = size <= 20 ? 0.74 : size <= 24 ? 0.72 : 0.68
+  const target = size * glyphRatio
   const s = target / 24
   const offset = (size - target) / 2
+  const strokeW = size <= 16 ? 2.65 : size <= 20 ? 2.5 : size <= 32 ? 2.35 : 2.2
+  const borderW = Math.max(0.75, size * 0.035)
+
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
+  <defs>
+    <linearGradient id="tbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2994FF"/>
+      <stop offset="55%" stop-color="#136AE8"/>
+      <stop offset="100%" stop-color="#084BB8"/>
+    </linearGradient>
+    <linearGradient id="tglow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="${pad}" y="${pad}" width="${box}" height="${box}" rx="${rx}"
+        fill="url(#tbg)" stroke="#06398A" stroke-opacity="0.45" stroke-width="${borderW}"/>
+  <rect x="${pad}" y="${pad}" width="${box}" height="${box * 0.52}" rx="${rx}" fill="url(#tglow)"/>
   <g transform="translate(${offset},${offset}) scale(${s})"
-     fill="none" stroke="${color}" stroke-width="2"
+     fill="none" stroke="#ffffff" stroke-width="${strokeW}"
      stroke-linecap="round" stroke-linejoin="round">
     ${GAMEPAD_PATHS}
   </g>
@@ -132,11 +154,11 @@ async function main() {
   await writeFile(path.join(ASSETS, 'app.ico'), ico)
   console.log(`app.ico 完成 (${appPNGs.length} 尺寸, ${ico.length} 字节)`)
 
-  // 3) 托盘图标：白色字形（深色任务栏）
-  const traySizes = [64, 48, 32, 24, 16]
+  // 3) 托盘图标：高对比度亮蓝圆角徽章 + 纯白加粗手柄（同时包含 20px / 24px 原生高分屏托盘尺寸）
+  const traySizes = [64, 48, 32, 24, 20, 16]
   const trayPNGs = []
   for (const sz of traySizes) {
-    trayPNGs.push({ size: sz, buf: await renderPNG(traySVG(sz, '#ffffff'), sz) })
+    trayPNGs.push({ size: sz, buf: await renderPNG(traySVG(sz), sz) })
   }
   const trayIco = buildICO(trayPNGs)
   await writeFile(path.join(ASSETS, 'tray.ico'), trayIco)

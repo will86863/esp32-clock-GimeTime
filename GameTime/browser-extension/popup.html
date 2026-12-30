@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      width: 290px;
+      margin: 0;
+      padding: 14px 16px;
+      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #0f172a;
+      color: #f1f5f9;
+      font-size: 13px;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .title { font-weight: 700; font-size: 14px; }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+    .off { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .card {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .muted { color: #94a3b8; font-size: 11.5px; margin-top: 4px; line-height: 1.4; }
+    .vid { font-weight: 600; margin-top: 4px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <span class="title">GameTime 视频桥接</span>
+    <span id="conn" class="badge off">检测中...</span>
+  </div>
+  <div class="card">
+    <div class="row">
+      <span>启用浏览器视频上报</span>
+      <input id="toggle" type="checkbox" checked />
+    </div>
+    <div class="muted">仅在 B站 / YouTube / Twitch / AcFun 等白名单视频站生效，绝不读取普通网页。</div>
+  </div>
+  <div class="card">
+    <div class="muted">当前正在同步</div>
+    <div id="now" class="vid">当前无播放中的视频</div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -13,8 +13,8 @@
   "info": {
     "companyName": "GameTime",
     "productName": "GameTime",
-    "productVersion": "1.2.0",
+    "productVersion": "2.0.0",
     "copyright": "",
-    "comments": "ESP32 游戏时长上位机"
+    "comments": "ESP32 游戏时长与博客状态同步上位机"
   }
 }

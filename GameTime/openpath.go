@@ -51,10 +51,7 @@ func openPath(path string) error {
 	return startExplorerAt(abs)
 }
 
-// startExplorerAt 用 explorer.exe 打开指定目录。
-func startExplorerAt(dir string) error {
-	// explorer.exe 在 Windows 目录根下，不在 System32（实测 System32 下没有）。
-	// 依次尝试几个常见位置，最后回退到依赖 PATH 解析。
+func resolveExplorerExe() string {
 	windir := os.Getenv("WINDIR")
 	if windir == "" {
 		windir = os.Getenv("SystemRoot")
@@ -67,29 +64,38 @@ func startExplorerAt(dir string) error {
 		filepath.Join(windir, "System32", "explorer.exe"),
 		"explorer.exe",
 	}
-	exe := ""
 	for _, c := range candidates {
 		if c == "explorer.exe" {
-			exe = c // 最后兜底，交给 CreateProcess 的搜索路径
-			break
+			return c
 		}
 		if _, err := os.Stat(c); err == nil {
-			exe = c
-			break
+			return c
 		}
 	}
-	if exe == "" {
-		exe = "explorer.exe"
+	return "explorer.exe"
+}
+
+// startExplorerAt 用 explorer.exe 打开指定目录。
+func startExplorerAt(dir string) error {
+	exe := resolveExplorerExe()
+	return spawnExplorerProcess(exe, `"`+exe+`" "`+dir+`"`)
+}
+
+// revealInExplorer 在资源管理器中选中指定文件（直接调 CreateProcess 启动 explorer.exe /select，不经过 cmd.exe /c，安全支持含 & % ^ 等特殊字符的目录名）。
+func revealInExplorer(filePath string) error {
+	abs, err := filepath.Abs(filePath)
+	if err != nil {
+		abs = filePath
 	}
+	exe := resolveExplorerExe()
+	return spawnExplorerProcess(exe, `"`+exe+`" /select,"`+abs+`"`)
+}
+
+func spawnExplorerProcess(exe, cmdline string) error {
 	exePtr, err := syscall.UTF16PtrFromString(exe)
 	if err != nil {
 		return err
 	}
-	// 关键：CreateProcess 的 lpCommandLine 必须是完整命令行，
-	// 第一个 token 是程序名，不能只传参数。
-	// 之前只传 `"<目录>"`，explorer 把整个字符串当成"打开方式"解释，
-	// 结果打开的是资源管理器首页（::{F874310E-...}）而不是目标文件夹。
-	cmdline := `"` + exe + `" "` + dir + `"`
 	argsPtr, err := syscall.UTF16PtrFromString(cmdline)
 	if err != nil {
 		return err
@@ -106,56 +112,7 @@ func startExplorerAt(dir string) error {
 	); err != nil {
 		return fmt.Errorf("启动资源管理器失败: %w", err)
 	}
-	// 等一小会儿，能尽早发现"启动即失败"的情况
-	_, _ = syscall.WaitForSingleObject(pi.Process, 1500)
-	_ = syscall.CloseHandle(pi.Thread)
-	_ = syscall.CloseHandle(pi.Process)
-	return nil
-}
-
-// revealInExplorer 在资源管理器中选中指定文件。
-// 用 explorer.exe /select, 是 Windows 的官方做法。
-func revealInExplorer(filePath string) error {
-	abs, err := filepath.Abs(filePath)
-	if err != nil {
-		abs = filePath
-	}
-	// explorer 的 /select, 后面必须紧跟逗号，且参数整体传给它
-	comspec := os.Getenv("COMSPEC")
-	if comspec == "" {
-		comspec = `C:\Windows\System32\cmd.exe`
-	}
-	// 用 cmd /c start 避免 explorer 的退出码歧义
-	arg := `/c start "" explorer.exe /select,"` + abs + `"`
-	return runHidden(comspec, arg)
-}
-
-// runHidden 启动一个不显示窗口的进程。
-// args 是「参数部分」，函数会自动把 exe 拼到命令行最前面
-// （CreateProcess 要求 lpCommandLine 以程序名开头）。
-func runHidden(exe, args string) error {
-	exePtr, err := syscall.UTF16PtrFromString(exe)
-	if err != nil {
-		return err
-	}
-	cmdline := `"` + exe + `" ` + args
-	argsPtr, err := syscall.UTF16PtrFromString(cmdline)
-	if err != nil {
-		return err
-	}
-	var si syscall.StartupInfo
-	si.Flags |= syscall.STARTF_USESHOWWINDOW
-	si.ShowWindow = 0 // SW_HIDE
-	var pi syscall.ProcessInformation
-
-	// CREATE_NO_WINDOW = 0x08000000
-	const createNoWindow = 0x08000000
-	if err := syscall.CreateProcess(
-		exePtr, argsPtr, nil, nil, false,
-		createNoWindow, nil, nil, &si, &pi,
-	); err != nil {
-		return err
-	}
+	_, _ = syscall.WaitForSingleObject(pi.Process, 1200)
 	_ = syscall.CloseHandle(pi.Thread)
 	_ = syscall.CloseHandle(pi.Process)
 	return nil

@@ -18,7 +18,7 @@ import (
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "1.2.0"
+const appVersion = "2.0.0"
 
 //go:embed all:frontend/dist
 var assets embed.FS
@@ -49,6 +49,7 @@ func main() {
 	initPaths()
 	initLogging()
 	initStats()
+	initDailyUsage()
 
 	// 解析 -minimized：开机自启时直接进托盘，不弹窗
 	startHidden := hasFlag(os.Args[1:], "-minimized", "--minimized", "/minimized")
@@ -61,9 +62,25 @@ func main() {
 	}
 	defer releaseSingleInstance()
 
-	// 自启状态与注册表对齐（exe 路径变了会自动修正）
-	if cfg, err := LoadConfig(); err == nil && cfg.Autostart {
-		_ = SetAutostart(true)
+	// 自启状态与注册表对齐（exe 路径变了会自动修正），同时预读主题避免启动白屏闪烁
+	initBg := &options.RGBA{R: 244, G: 246, B: 250, A: 255}
+	initWinTheme := windows.SystemDefault
+	if cfg, err := LoadConfig(); err == nil {
+		if cfg.Autostart {
+			_ = SetAutostart(true)
+		}
+		switch strings.ToLower(strings.TrimSpace(cfg.Theme.ThemeMode)) {
+		case "dark":
+			initWinTheme = windows.Dark
+			if cfg.Theme.PureBlackDark {
+				initBg = &options.RGBA{R: 0, G: 0, B: 0, A: 255}
+			} else {
+				initBg = &options.RGBA{R: 15, G: 20, B: 28, A: 255}
+			}
+		case "light":
+			initWinTheme = windows.Light
+			initBg = &options.RGBA{R: 244, G: 246, B: 250, A: 255}
+		}
 	}
 
 	StartMonitor()
@@ -93,17 +110,18 @@ func main() {
 	}
 
 	err := wails.Run(&options.App{
-		Title:            "GameTime · 游戏时长",
-		Width:            1080,
-		Height:           760,
+		Title:            "GameTime · 桌面使用与小屏同步",
+		Width:            1120,
+		Height:           780,
 		MinWidth:         900,
 		MinHeight:        620,
+		Frameless:        true,
 		// 注意：Wails v2 不允许同时设置 Assets 与 AssetServer，
 		// 统一走 AssetServer（v2 的推荐方式）。
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		BackgroundColour: &options.RGBA{R: 243, G: 243, B: 243, A: 255},
+		BackgroundColour: initBg,
 		OnStartup:        mainApp.startup,
 		OnShutdown:       func(ctx context.Context) {},
 		Bind:             []interface{}{mainApp},
@@ -116,10 +134,12 @@ func main() {
 			CSSDropValue:       "drop",
 		},
 		Windows: &windows.Options{
-			WebviewIsTransparent: false,
-			WindowIsTranslucent:  false,
-			DisableWindowIcon:    false,
-			WebviewUserDataPath:  filepath.Join(appDataDir(), "WebView2"),
+			WebviewIsTransparent:              false,
+			WindowIsTranslucent:               false,
+			DisableWindowIcon:                 false,
+			DisableFramelessWindowDecorations: false,
+			Theme:                             initWinTheme,
+			WebviewUserDataPath:               filepath.Join(appDataDir(), "WebView2"),
 		},
 		// 关闭按钮 = 隐藏到托盘，不退出进程
 		OnBeforeClose: func(ctx context.Context) (prevent bool) {
@@ -180,9 +200,14 @@ func equalFold(a, b string) bool {
 	return true
 }
 
-// initLogging 把日志写文件（-H=windowsgui 没有控制台）。
+// initLogging 把日志写文件（-H=windowsgui 没有控制台），超过 5MB 时自动单文件轮转防止无限膨胀。
 func initLogging() {
 	p := filepath.Join(appDataDir(), "gametime.log")
+	if st, err := os.Stat(p); err == nil && st.Size() > 5*1024*1024 {
+		old := p + ".old"
+		_ = os.Remove(old)
+		_ = os.Rename(p, old)
+	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return

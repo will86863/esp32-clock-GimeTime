@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -177,40 +179,129 @@ func RunningAppID() string {
 	return ""
 }
 
-// exeBlocklist 明确不是游戏主程序的 exe 关键字（小写匹配）。
+// exeBlocklist 明确不是游戏主程序的辅助/崩溃收集/安装组件关键字（小写匹配）。
 var exeBlocklist = []string{
 	"unins", "uninst", "setup", "installer", "vcredist", "vc_redist",
 	"dxsetup", "directx", "dotnet", "crashhandler", "crashreport",
-	"crashpad", "unitycrashhandler", "report", "updater", "update.exe",
-	"launcher_installer", "easyanticheat", "eac_", "battleye", "be_",
-	"steamerrorreporter", "notification_helper", "touchup", "helper.exe",
+	"crashpad", "unitycrashhandler", "ue4prereq", "ueprereq", "prereq",
+	"report", "updater", "update.exe", "patcher", "launcher_installer",
+	"easyanticheat", "eac_", "battleye", "be_", "steamerrorreporter",
+	"notification_helper", "touchup", "helper.exe", "zfgamebrowser",
+	"cef_process", "webhelper", "elevate.exe", "7z.exe",
+	"moduploader", "sceneeditor", "unittest",
+}
+
+// launcherNameKeywords 启动器/引导壳常见文件名关键字（优先级低于真实游戏主程序）。
+var launcherNameKeywords = []string{
+	"launcher", "launch.exe", "bootstrap", "start.exe", "starter",
+	"play.exe", "autorun", "config.exe", "settings.exe", "leproc",
+}
+
+// isAuxiliaryNoiseExe 判断是否为安装器/崩溃上报/内嵌浏览器等绝不该算作游戏本体的辅助进程。
+func isAuxiliaryNoiseExe(exeNameOrPath string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(exeNameOrPath)))
+	if base == "" || isSystemNoiseProcess(base) {
+		return true
+	}
+	for _, b := range exeBlocklist {
+		if strings.Contains(base, b) {
+			return true
+		}
+	}
+	return false
+}
+
+// isLikelyLauncherExe 判断一个 exe 是否像是启动器或极小的 Unreal/Unity 引导壳。
+func isLikelyLauncherExe(exePath string, fileSize int64) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(exePath)))
+	if base == "" {
+		return false
+	}
+	for _, kw := range launcherNameKeywords {
+		if strings.Contains(base, kw) {
+			return true
+		}
+	}
+	if fileSize <= 0 && exePath != "" {
+		if st, err := os.Stat(exePath); err == nil && !st.IsDir() {
+			fileSize = st.Size()
+		}
+	}
+	// Galgame 汉化补丁注入壳 / 小体积引导器（例如 360KB 的 SiglusEngine_CHS.exe 同目录旁有 8.5MB 的 SiglusEngine.exe）：
+	// 当自身体积 < 1.5MB 且同文件夹内存在 >= 2MB 且体积至少大 4 倍的非辅助主程序时，判定为引导/注入启动器
+	if fileSize > 0 && fileSize < 1536*1024 && exePath != "" {
+		dir := filepath.Dir(exePath)
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".exe") {
+					continue
+				}
+				if strings.EqualFold(e.Name(), base) || isAuxiliaryNoiseExe(e.Name()) {
+					continue
+				}
+				if info, ierr := e.Info(); ierr == nil {
+					if info.Size() >= 2*1024*1024 && info.Size() >= fileSize*4 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	// Unreal Engine 根目录常见 100KB~600KB 的同名 Bootstrapper，真正主程序在 Binaries\Win64\*-Shipping.exe
+	if fileSize > 0 && fileSize < 750*1024 {
+		dir := filepath.Dir(exePath)
+		if st, err := os.Stat(filepath.Join(dir, "Engine")); err == nil && st.IsDir() {
+			return true
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.IsDir() {
+				if st, err := os.Stat(filepath.Join(dir, e.Name(), "Binaries")); err == nil && st.IsDir() {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // exePreferredKeywords 更像主程序的关键字（小写匹配）。
-var exePreferredKeywords = []string{"game", "start", "play", "win64", "shipping"}
+var exePreferredKeywords = []string{"shipping", "win64", "game", "client", "x64", "start", "play"}
 
-// ListExeCandidates 扫描游戏安装目录，列出候选 exe（含大小与图标）。
-//
-// 排序：优先推荐的在前，其次体积大的在前（主程序通常比工具大）。
-func ListExeCandidates(game *SteamGame, limit int) []ExeCandidate {
-	if game == nil || game.FullPath == "" || !game.Installed {
+// ScanDirExeCandidates 扫描任意游戏根目录下的所有候选主程序 exe（支持深度 4，自动把真实游戏本体排在启动器/引导壳前面）。
+func ScanDirExeCandidates(rootDir string, limit int) []ExeCandidate {
+	rootDir = strings.TrimSpace(rootDir)
+	if rootDir == "" {
+		return nil
+	}
+	if st, err := os.Stat(rootDir); err != nil || !st.IsDir() {
 		return nil
 	}
 	if limit <= 0 {
 		limit = 20
 	}
 
-	var out []ExeCandidate
-	_ = filepath.Walk(game.FullPath, func(p string, info os.FileInfo, err error) error {
+	type scoredCand struct {
+		cand       ExeCandidate
+		isLauncher bool
+		score      int64
+	}
+
+	var scored []scoredCand
+	_ = filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil // 无权限的目录直接跳过
+			return nil
 		}
 		if info.IsDir() {
-			// 跳过明显不是游戏本的子目录，减少误报
 			base := strings.ToLower(info.Name())
 			if base == "redist" || base == "redistributables" || base == "_commonredist" ||
 				base == "directx" || base == "dotnet" || base == "vcredist" ||
-				base == "installer" || base == "support" {
+				base == "installer" || base == "support" || base == "crashreportclient" ||
+				base == "prereq" || base == "mono" || base == "MonoBleedingEdge" {
+				return filepath.SkipDir
+			}
+			rel, _ := filepath.Rel(rootDir, p)
+			if strings.Count(rel, string(os.PathSeparator)) > 4 {
 				return filepath.SkipDir
 			}
 			return nil
@@ -218,13 +309,17 @@ func ListExeCandidates(game *SteamGame, limit int) []ExeCandidate {
 		if !strings.EqualFold(filepath.Ext(p), ".exe") {
 			return nil
 		}
-		// 限制搜索深度，避免超大目录树卡住
-		rel, _ := filepath.Rel(game.FullPath, p)
-		if strings.Count(rel, string(os.PathSeparator)) > 3 {
+		rel, _ := filepath.Rel(rootDir, p)
+		if strings.Count(rel, string(os.PathSeparator)) > 4 {
 			return nil
 		}
 
 		lower := strings.ToLower(filepath.Base(p))
+		lowRel := strings.ToLower(rel)
+		if strings.Contains(lowRel, `engine\binaries`) || strings.Contains(lowRel, `engine\extras`) {
+			return nil
+		}
+
 		blocked := ""
 		for _, b := range exeBlocklist {
 			if strings.Contains(lower, b) {
@@ -232,52 +327,107 @@ func ListExeCandidates(game *SteamGame, limit int) []ExeCandidate {
 				break
 			}
 		}
+
+		launcher := isLikelyLauncherExe(p, info.Size())
 		cand := ExeCandidate{
 			Path:     p,
 			Name:     filepath.Base(p),
 			Size:     info.Size(),
 			SizeText: humanSize(info.Size()),
-			Icon:     iconDataURL(p),
 		}
+
+		var sc int64
 		if blocked != "" {
-			cand.Reason = "疑似安装/组件程序（" + blocked + "）"
+			cand.Preferred = false
+			cand.Reason = "辅助/安装组件（" + blocked + "）"
+			sc = -1_000_000_000
+		} else if launcher {
+			cand.Preferred = false
+			cand.Reason = "启动器 / 引导程序（建议优先选下方游戏本体）"
+			sc = info.Size() / 10
 		} else {
 			cand.Preferred = true
-			cand.Reason = "候选主程序"
-			for _, k := range exePreferredKeywords {
-				if strings.Contains(lower, k) {
-					cand.Reason = "候选主程序（含关键字 " + k + "）"
-					break
+			cand.Reason = "推荐游戏主程序"
+			sc = 100_000_000 + info.Size()
+			if strings.Contains(lower, "shipping") {
+				cand.Reason = "Unreal 引擎游戏本体（Shipping）"
+				sc += 500_000_000
+			} else if strings.Contains(lowRel, `binaries\win64`) {
+				cand.Reason = "Win64 游戏本体"
+				sc += 250_000_000
+			} else {
+				for _, e := range []string{"unityplayer.dll", "gameassembly.dll"} {
+					if _, err := os.Stat(filepath.Join(filepath.Dir(p), e)); err == nil {
+						cand.Reason = "Unity 引擎游戏本体"
+						sc += 400_000_000
+						break
+					}
 				}
 			}
 		}
-		out = append(out, cand)
+
+		scored = append(scored, scoredCand{
+			cand:       cand,
+			isLauncher: launcher,
+			score:      sc,
+		})
 		return nil
 	})
 
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Preferred != out[j].Preferred {
-			return out[i].Preferred
+	// 若目录里只有启动器没有其它主程序，把第一个启动器标回 Preferred
+	hasPreferred := false
+	for _, s := range scored {
+		if s.cand.Preferred {
+			hasPreferred = true
+			break
 		}
-		return out[i].Size > out[j].Size
+	}
+	if !hasPreferred {
+		for i := range scored {
+			if scored[i].isLauncher {
+				scored[i].cand.Preferred = true
+				scored[i].score += 100_000_000
+				break
+			}
+		}
+	}
+
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].cand.Preferred != scored[j].cand.Preferred {
+			return scored[i].cand.Preferred
+		}
+		return scored[i].score > scored[j].score
 	})
 
-	// 只保留前 limit 个：优先保留推荐的，被排除的仅在数量不足时补充
 	var picked []ExeCandidate
-	for _, c := range out {
-		if c.Preferred {
-			picked = append(picked, c)
+	for _, s := range scored {
+		if s.cand.Preferred && len(picked) < limit {
+			picked = append(picked, s.cand)
 		}
 	}
-	for _, c := range out {
-		if !c.Preferred && len(picked) < limit {
-			picked = append(picked, c)
+	for _, s := range scored {
+		if !s.cand.Preferred && len(picked) < limit {
+			picked = append(picked, s.cand)
 		}
 	}
-	if len(picked) > limit {
-		picked = picked[:limit]
+
+	iconPaths := make([]string, 0, len(picked))
+	for _, c := range picked {
+		iconPaths = append(iconPaths, c.Path)
+	}
+	warmIconDataURLs(iconPaths)
+	for i := range picked {
+		picked[i].Icon = iconDataURL(picked[i].Path)
 	}
 	return picked
+}
+
+// ListExeCandidates 扫描 Steam 游戏安装目录，列出候选 exe（含大小与图标）。
+func ListExeCandidates(game *SteamGame, limit int) []ExeCandidate {
+	if game == nil || game.FullPath == "" || !game.Installed {
+		return nil
+	}
+	return ScanDirExeCandidates(game.FullPath, limit)
 }
 
 // humanSize 人类可读体积。
@@ -300,4 +450,191 @@ func humanSize(n int64) string {
 		return itoa(whole) + "." + itoa(frac) + " " + suffix
 	}
 	return itoa(whole) + " " + suffix
+}
+
+// ============================================================
+// 本机 Steam 家庭共享组（FamilyGroup）自动识别
+// 从 Steam\userdata\<accountid>\config\localconfig.vdf 提取家庭组名与成员 SteamID64
+// ============================================================
+
+const steamID64Base uint64 = 76561197960265728
+
+type SteamFamilyInfo struct {
+	GroupID        string   `json:"groupId,omitempty"`
+	GroupName      string   `json:"groupName,omitempty"`
+	MemberSteamIDs []string `json:"memberSteamIds,omitempty"`
+}
+
+var (
+	reFamilyGroupID   = regexp.MustCompile(`"groupid"\s+"(\d+)"`)
+	reFamilyGroupName = regexp.MustCompile(`"name"\s+"([^"]*)"`)
+	reFamilyAccountID = regexp.MustCompile(`"accountid"\s+"(\d+)"`)
+
+	familyCacheMu sync.Mutex
+	familyCached  *SteamFamilyInfo
+	familyCacheAt time.Time
+)
+
+func extractVDFSection(raw, key string) string {
+	idx := strings.Index(raw, `"`+key+`"`)
+	if idx < 0 {
+		return ""
+	}
+	rest := raw[idx+len(key)+2:]
+	openIdx := strings.IndexByte(rest, '{')
+	if openIdx < 0 {
+		return ""
+	}
+	depth := 0
+	inQuote := false
+	escaped := false
+	for i := openIdx; i < len(rest); i++ {
+		ch := rest[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if ch == '{' {
+			depth++
+		} else if ch == '}' {
+			depth--
+			if depth == 0 {
+				return rest[openIdx : i+1]
+			}
+		}
+	}
+	return ""
+}
+
+func parseSteamFamilyGroupFromVDF(raw string) *SteamFamilyInfo {
+	sec := extractVDFSection(raw, "FamilyGroup")
+	if sec == "" {
+		return nil
+	}
+	info := &SteamFamilyInfo{}
+	if m := reFamilyGroupID.FindStringSubmatch(sec); len(m) > 1 {
+		info.GroupID = strings.TrimSpace(m[1])
+	}
+	// 取 members 块之前的顶层 name，防止匹配到其他子字段
+	headerPart := sec
+	if memIdx := strings.Index(sec, `"members"`); memIdx > 0 {
+		headerPart = sec[:memIdx]
+	}
+	if m := reFamilyGroupName.FindStringSubmatch(headerPart); len(m) > 1 {
+		info.GroupName = strings.TrimSpace(m[1])
+	}
+	membersSec := extractVDFSection(sec, "members")
+	if membersSec == "" {
+		membersSec = sec
+	}
+	seen := map[string]bool{}
+	for _, m := range reFamilyAccountID.FindAllStringSubmatch(membersSec, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		acct, err := strconv.ParseUint(m[1], 10, 64)
+		if err != nil || acct == 0 {
+			continue
+		}
+		sid64 := strconv.FormatUint(steamID64Base+acct, 10)
+		if !seen[sid64] {
+			seen[sid64] = true
+			info.MemberSteamIDs = append(info.MemberSteamIDs, sid64)
+		}
+	}
+	if len(info.MemberSteamIDs) == 0 {
+		return nil
+	}
+	return info
+}
+
+func activeSteamAccountID() string {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Valve\Steam\ActiveProcess`, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue("ActiveUser")
+	if err != nil || v == 0 {
+		return ""
+	}
+	return strconv.FormatUint(uint64(v), 10)
+}
+
+func ReadLocalSteamFamilyGroup() *SteamFamilyInfo {
+	root := steamRoot()
+	if root == "" {
+		return nil
+	}
+	udRoot := filepath.Join(root, "userdata")
+	entries, err := os.ReadDir(udRoot)
+	if err != nil {
+		return nil
+	}
+
+	activeID := activeSteamAccountID()
+	type candidate struct {
+		path    string
+		modTime time.Time
+		active  bool
+	}
+	var cands []candidate
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if _, err := strconv.ParseUint(name, 10, 64); err != nil {
+			continue
+		}
+		cfgPath := filepath.Join(udRoot, name, "config", "localconfig.vdf")
+		st, err := os.Stat(cfgPath)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		cands = append(cands, candidate{
+			path:    cfgPath,
+			modTime: st.ModTime(),
+			active:  activeID != "" && name == activeID,
+		})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].active != cands[j].active {
+			return cands[i].active
+		}
+		return cands[i].modTime.After(cands[j].modTime)
+	})
+
+	for _, c := range cands {
+		data, err := os.ReadFile(c.path)
+		if err != nil {
+			continue
+		}
+		if info := parseSteamFamilyGroupFromVDF(string(data)); info != nil {
+			return info
+		}
+	}
+	return nil
+}
+
+func cachedSteamFamilyGroup() *SteamFamilyInfo {
+	familyCacheMu.Lock()
+	defer familyCacheMu.Unlock()
+	if !familyCacheAt.IsZero() && time.Since(familyCacheAt) < 10*time.Minute {
+		return familyCached
+	}
+	familyCached = ReadLocalSteamFamilyGroup()
+	familyCacheAt = time.Now()
+	return familyCached
 }

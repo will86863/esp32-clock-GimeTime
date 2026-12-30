@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "GameTime Media Bridge · 视频状态与时长桥接",
+  "version": "1.0.0",
+  "description": "将白名单视频网站（哔哩哔哩 / YouTube / Twitch / AcFun 等）的播放状态、标题与进度实时推送给本机 GameTime，支持博客状态展示与每日看视频统计。",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": [
+    "http://127.0.0.1:17580/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.bilibili.com/*",
+        "*://*.youtube.com/*",
+        "*://*.twitch.tv/*",
+        "*://*.acfun.cn/*",
+        "*://*.nicovideo.jp/*",
+        "*://*.netflix.com/*",
+        "*://*.disneyplus.com/*",
+        "*://*.iqiyi.com/*",
+        "*://v.qq.com/*",
+        "*://*.youku.com/*",
+        "*://*.douyin.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "GameTime 视频状态桥接",
+    "default_popup": "popup.html"
+  }
+}

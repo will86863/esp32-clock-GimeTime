@@ -111,18 +111,36 @@ func (s *udpSender) Close() {
 
 // LiveStatus 概览页展示的实时状态。
 type LiveStatus struct {
-	Running   bool   `json:"running"`    // 当前是否有已添加程序在运行
-	Name      string `json:"name"`       // 当前程序显示名
-	Up        int64  `json:"up"`         // 当前会话秒数
-	Today     int64  `json:"today"`      // 今日已添加程序合计秒数
-	ESP32OK   bool   `json:"esp32ok"`    // 最近一次发送是否成功
-	ESP32Err  string `json:"esp32err"`   // 最近一次错误
-	Target    string `json:"target"`     // 当前目标 ip:port
-	LastSent  int64  `json:"lastsent"`   // 最近成功发送的 unix 秒
-	ExeName   string `json:"exename"`    // 当前进程名
-	Version   string `json:"version"`    // 程序版本
-	Autostart bool   `json:"autostart"`  // 开机自启是否开启
-	StartedAt int64  `json:"startedat"`  // 本程序启动 unix 秒
+	Running             bool   `json:"running"`              // 当前是否有已添加程序在运行
+	Name                string `json:"name"`                 // 当前程序显示名
+	BlogName            string `json:"blog_name"`            // 当前程序完整展示名
+	GameIcon            string `json:"game_icon"`            // 当前运行程序图标
+	Up                  int64  `json:"up"`                   // 当前会话秒数
+	Today               int64  `json:"today"`                // 今日已添加程序合计秒数
+	ESP32OK             bool   `json:"esp32ok"`              // 最近一次发送是否成功
+	ESP32Err            string `json:"esp32err"`             // 最近一次错误
+	Target              string `json:"target"`               // 当前目标 ip:port
+	LastSent            int64  `json:"lastsent"`             // 最近成功发送的 unix 秒
+	ExeName             string `json:"exename"`              // 当前进程名
+	Version             string `json:"version"`              // 程序版本
+	Autostart           bool   `json:"autostart"`            // 开机自启是否开启
+	StartedAt           int64  `json:"startedat"`            // 本程序启动 unix 秒
+	BlogEnabled         bool   `json:"blog_enabled"`         // 博客状态同步开关
+	BlogOK              bool   `json:"blog_ok"`              // 最近一次博客上报是否成功
+	BlogErr             string `json:"blog_err"`             // 最近一次博客上报错误
+	BlogLastSent        int64  `json:"blog_last_sent"`       // 最近成功上报博客的 unix 秒
+	NowPlayingTitle     string `json:"now_playing_title"`    // 当前 SMTC 正在播放歌曲名
+	NowPlayingArtist    string `json:"now_playing_artist"`   // 当前 SMTC 正在播放歌手
+	NowPlayingApp       string `json:"now_playing_app"`      // 当前 SMTC 播放器来源
+	NowWatchingTitle    string `json:"now_watching_title"`   // 当前正在观看的视频标题
+	NowWatchingArtist   string `json:"now_watching_artist"`  // 当前视频 UP主/频道
+	NowWatchingSite     string `json:"now_watching_site"`    // 当前视频平台（如 哔哩哔哩 / YouTube）
+	NowWatchingApp      string `json:"now_watching_app"`     // 浏览器或播放器名
+	NowWatchingSource   string `json:"now_watching_source"`  // "extension" | "smtc"
+	NowWatchingProgress int    `json:"now_watching_progress"`// 播放进度百分比 (0-100)
+	ExtensionConnected  bool   `json:"extension_connected"`  // 浏览器扩展是否在线连接
+	DailyScreenSeconds  int64  `json:"daily_screen_seconds"` // 今日全电脑活跃使用总秒数
+	DailyMediaSeconds   int64  `json:"daily_media_seconds"`  // 今日电脑看视频总秒数
 }
 
 var (

@@ -3,40 +3,201 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
-// Game 一个被监控的程序。
+// Game 一个被监控的 OLED 游戏/程序。
 type Game struct {
-	ID      string `json:"id"`      // 稳定 id（用于统计关联），程序自动生成
-	Exe     string `json:"exe"`     // 可执行文件完整路径
-	Process string `json:"process"` // 进程名，如 eldenring.exe（由 Exe 推导，可手工修正）
-	Display string `json:"display"` // 自定义英文显示名，≤16 ASCII
-	AppID   string `json:"appid"`   // Steam appid（非 Steam 程序为空）
-	Source  string `json:"source"`  // 来源：exe/lnk/url/steam
+	ID       string   `json:"id"`                  // 稳定 id（用于统计关联），程序自动生成
+	Exe      string   `json:"exe"`                 // 主可执行文件完整路径
+	AltExes  []string `json:"alt_exes,omitempty"`  // 额外关联的真实游戏主程序路径（解决启动器/Mod加载器/双端不同进程）
+	WatchDir string   `json:"watch_dir,omitempty"` // 游戏专属根目录（非空且非 "-" 时自动匹配该目录下实际运行的游戏主进程）
+	Process  string   `json:"process"`             // 进程名，如 eldenring.exe
+	Display  string   `json:"display"`             // 自定义英文显示名，≤16 ASCII（用于 ESP32 OLED）
+	BlogName string   `json:"blog_name,omitempty"` // 博客展示名（可选，支持中文/完整标题）
+	AppID    string   `json:"appid"`               // Steam appid（非 Steam 程序为空）
+	Source   string   `json:"source"`              // 来源：exe/lnk/url/steam/dir
+	SyncBlog *bool    `json:"sync_blog,omitempty"` // 是否允许把该游戏状态同步到博客（默认 nil = true）
+	Icon     string   `json:"icon,omitempty"`      // 仅内存态附加给前端展示，落盘时清空不占体积
+}
+
+// ShouldSyncBlog 返回该程序是否允许同步到博客。
+func (g Game) ShouldSyncBlog() bool {
+	return g.SyncBlog == nil || *g.SyncBlog
+}
+
+// CategoryDef 应用分类定义（对齐手机端 WillUsageSync 内置分类 + 用户自定义分类）。
+type CategoryDef struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ColorHex      string `json:"color_hex"`
+	DefaultUpload bool   `json:"default_upload"`
+	Keywords      string `json:"keywords,omitempty"`
+	Builtin       bool   `json:"builtin"`
+}
+
+// DesktopThemeConfig 桌面端 Miuix / Liquid Glass 外观与主题配置。
+type DesktopThemeConfig struct {
+	ThemeMode          string  `json:"theme_mode"`           // "system" | "light" | "dark"
+	MonetEnabled       bool    `json:"monet_enabled"`        // 是否启用自定义 Monet 基准色
+	KeyColor           string  `json:"key_color"`            // 主题色 Hex，如 "#3482FF"
+	PureBlackDark      bool    `json:"pure_black_dark"`      // 纯黑深色背景 (AMOLED)
+	EnableBlur         bool    `json:"enable_blur"`          // 顶栏/导航栏/弹窗毛玻璃模糊
+	PageScale          float64 `json:"page_scale"`           // 0.85 ~ 1.15
+	NavStyle           string  `json:"nav_style"`            // "glass_rail" | "liquid_bottom" | "compact_rail"
+	ShowSystemOverview bool    `json:"show_system_overview"` // 概览页是否包含系统与后台应用
 }
 
 // Config 程序配置。
 type Config struct {
-	ESP32IP     string `json:"esp32_ip"`
-	ESP32Port   int    `json:"esp32_port"`
-	IntervalSec int    `json:"interval_sec"`
-	Autostart   bool   `json:"autostart"`
-	StartHidden bool   `json:"start_hidden"` // 开机启动时最小化
-	Games       []Game `json:"games"`
+	ESP32IP              string             `json:"esp32_ip"`
+	ESP32Port            int                `json:"esp32_port"`
+	IntervalSec          int                `json:"interval_sec"`
+	Autostart            bool               `json:"autostart"`
+	StartHidden          bool               `json:"start_hidden"`
+	Games                []Game             `json:"games"`
+	AutoAddSteam         bool               `json:"auto_add_steam"`
+	BlogSyncEnabled      bool               `json:"blog_sync_enabled"`
+	BlogURL              string             `json:"blog_url"`
+	BlogToken            string             `json:"blog_token"`
+	BlogIntervalSec      int                `json:"blog_interval_sec"`
+	SyncMusic            bool               `json:"sync_music"`
+	IgnoreBrowserMusic   bool               `json:"ignore_browser_music"`
+	SyncVideo            bool               `json:"sync_video"`
+	VideoOnlyKnownSites  bool               `json:"video_only_known_sites"`
+	HideVideoTitleOnBlog bool               `json:"hide_video_title_on_blog"`
+	DailyUsageEnabled    bool               `json:"daily_usage_enabled"`
+	DailyUploadEnabled   bool               `json:"daily_upload_enabled"`
+	TelemetryDeviceID    string             `json:"telemetry_device_id"`
+	TelemetrySecret      string             `json:"telemetry_secret"`
+	IdleTimeoutSec       int                `json:"idle_timeout_sec"`
+	UploadMode           string             `json:"upload_mode"` // "blacklist" | "whitelist"
+	BlockedApps          []string           `json:"blocked_apps"`
+	AllowedApps          []string           `json:"allowed_apps"`
+	AppAliases           map[string]string  `json:"app_aliases"`
+	AppCategories        map[string]string  `json:"app_categories,omitempty"`
+	CustomCategories     []CategoryDef      `json:"custom_categories,omitempty"`
+	Theme                DesktopThemeConfig `json:"theme"`
+}
+
+const (
+	defaultBlogURL = ""
+)
+
+func defaultThemeConfig() DesktopThemeConfig {
+	return DesktopThemeConfig{
+		ThemeMode:          "system",
+		MonetEnabled:       true,
+		KeyColor:           "#3482FF",
+		PureBlackDark:      false,
+		EnableBlur:         true,
+		PageScale:          1.0,
+		NavStyle:           "glass_rail",
+		ShowSystemOverview: false,
+	}
+}
+
+// BuiltinCategories 返回与手机端 WillUsageSync 对齐的 9 个内置分类。
+func BuiltinCategories() []CategoryDef {
+	return []CategoryDef{
+		{ID: "game", Name: "游戏", ColorHex: "#3482FF", DefaultUpload: true, Builtin: true},
+		{ID: "video", Name: "视频影音", ColorHex: "#EC4899", DefaultUpload: true, Builtin: true},
+		{ID: "music", Name: "音乐音频", ColorHex: "#F59E0B", DefaultUpload: true, Builtin: true},
+		{ID: "social", Name: "社交沟通", ColorHex: "#22C55E", DefaultUpload: true, Builtin: true},
+		{ID: "browser", Name: "浏览器", ColorHex: "#06B6D4", DefaultUpload: true, Builtin: true},
+		{ID: "dev", Name: "创作开发", ColorHex: "#8B5CF6", DefaultUpload: true, Builtin: true},
+		{ID: "tool", Name: "实用工具", ColorHex: "#14B8A6", DefaultUpload: true, Builtin: true},
+		{ID: "other", Name: "日常其他", ColorHex: "#64748B", DefaultUpload: true, Builtin: true},
+		{ID: "system", Name: "系统与后台", ColorHex: "#94A3B8", DefaultUpload: false, Builtin: true},
+	}
+}
+
+// AllCategories 返回内置分类 + 用户自定义分类。
+func (c Config) AllCategories() []CategoryDef {
+	builtins := BuiltinCategories()
+	out := make([]CategoryDef, 0, len(builtins)+len(c.CustomCategories))
+	out = append(out, builtins...)
+	for _, cc := range c.CustomCategories {
+		cp := cc
+		cp.Builtin = false
+		if !isValidHexColor(cp.ColorHex) {
+			cp.ColorHex = "#3482FF"
+		}
+		if strings.TrimSpace(cp.ID) != "" && strings.TrimSpace(cp.Name) != "" {
+			out = append(out, cp)
+		}
+	}
+	return out
 }
 
 func defaultConfig() Config {
 	return Config{
-		ESP32IP:     "192.168.5.86", // 固件 MEMORY.md 记录的固定 IP
-		ESP32Port:   5005,           // 固件 GAME_UDP_PORT
-		IntervalSec: 1,
-		Autostart:   false,
-		StartHidden: true,
-		Games:       []Game{},
+		ESP32IP:              "192.168.5.86",
+		ESP32Port:            5005,
+		IntervalSec:          1,
+		Autostart:            false,
+		StartHidden:          true,
+		Games:                []Game{},
+		AutoAddSteam:         false,
+		BlogSyncEnabled:      false,
+		BlogURL:              defaultBlogURL,
+		BlogToken:            "",
+		BlogIntervalSec:      15,
+		SyncMusic:            true,
+		IgnoreBrowserMusic:   true,
+		SyncVideo:            true,
+		VideoOnlyKnownSites:  true,
+		HideVideoTitleOnBlog: false,
+		DailyUsageEnabled:    true,
+		DailyUploadEnabled:   false,
+		TelemetryDeviceID:    "",
+		TelemetrySecret:      "",
+		IdleTimeoutSec:       180,
+		UploadMode:           "blacklist",
+		BlockedApps:          []string{},
+		AllowedApps:          []string{},
+		AppAliases:           map[string]string{},
+		AppCategories:        map[string]string{},
+		CustomCategories:     []CategoryDef{},
+		Theme:                defaultThemeConfig(),
+	}
+}
+
+var reHexColor = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+
+func isValidHexColor(s string) bool {
+	return reHexColor.MatchString(strings.TrimSpace(s))
+}
+
+func normalizeThemeConfig(t *DesktopThemeConfig) {
+	switch t.ThemeMode {
+	case "light", "dark", "system":
+	default:
+		t.ThemeMode = "system"
+	}
+	if !isValidHexColor(t.KeyColor) {
+		t.KeyColor = "#3482FF"
+	}
+	if t.PageScale < 0.85 || t.PageScale > 1.15 {
+		if t.PageScale == 0 {
+			t.PageScale = 1.0
+		} else if t.PageScale < 0.85 {
+			t.PageScale = 0.85
+		} else {
+			t.PageScale = 1.15
+		}
+	}
+	switch t.NavStyle {
+	case "glass_rail", "liquid_bottom", "compact_rail":
+	default:
+		t.NavStyle = "glass_rail"
 	}
 }
 
@@ -49,13 +210,73 @@ func (c Config) Target() string {
 	return fmt.Sprintf("%s:%d", ip, c.ESP32Port)
 }
 
+// BlogHeartbeatURL 返回完整的博客心跳接收接口地址。
+func (c Config) BlogHeartbeatURL() string {
+	return normalizeBlogHeartbeatURL(c.BlogURL)
+}
+
+// BlogTelemetryURL 返回完整的博客每日记录上报接口地址。
+func (c Config) BlogTelemetryURL() string {
+	return normalizeBlogTelemetryURL(c.BlogURL)
+}
+
+func isLocalOrPrivateHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+func normalizeBlogBaseURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if u == "" {
+		return ""
+	}
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		u = "https://" + u
+	}
+	u = strings.TrimSuffix(u, "/api/presence/heartbeat")
+	u = strings.TrimSuffix(u, "/api/telemetry/usage")
+	u = strings.TrimRight(u, "/")
+	if parsed, err := url.Parse(u); err == nil && parsed.Host != "" {
+		// 非本机/局域网地址强制走 https://，防止公网明文泄露 X-Presence-Token
+		if strings.EqualFold(parsed.Scheme, "http") && !isLocalOrPrivateHost(parsed.Hostname()) {
+			parsed.Scheme = "https"
+			u = strings.TrimRight(parsed.String(), "/")
+		}
+	}
+	return u
+}
+
+func normalizeBlogHeartbeatURL(raw string) string {
+	base := normalizeBlogBaseURL(raw)
+	if base == "" {
+		return ""
+	}
+	return base + "/api/presence/heartbeat"
+}
+
+func normalizeBlogTelemetryURL(raw string) string {
+	base := normalizeBlogBaseURL(raw)
+	if base == "" {
+		return ""
+	}
+	return base + "/api/telemetry/usage"
+}
+
 var (
 	cfgMu   sync.RWMutex
 	cfgPath string
 )
 
-// appDataDir 返回配置与统计数据的存放目录：
-// %APPDATA%\GameTime\（不放在 exe 同目录，避免 Program Files 无写权限）
 func appDataDir() string {
 	if d := os.Getenv("APPDATA"); d != "" {
 		p := filepath.Join(d, "GameTime")
@@ -65,7 +286,6 @@ func appDataDir() string {
 	return "."
 }
 
-// initPaths 在启动时调用一次。
 func initPaths() {
 	cfgPath = filepath.Join(appDataDir(), "config.json")
 }
@@ -74,10 +294,10 @@ func initPaths() {
 func LoadConfig() (Config, error) {
 	cfgMu.RLock()
 	p := cfgPath
+	data, err := os.ReadFile(p)
 	cfgMu.RUnlock()
 
 	cfg := defaultConfig()
-	data, err := os.ReadFile(p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			_ = SaveConfig(cfg)
@@ -92,11 +312,6 @@ func LoadConfig() (Config, error) {
 	return cfg, nil
 }
 
-// stripBOM 去掉 UTF-8 BOM。
-//
-// 为什么需要：用户可能用手写脚本/PowerShell 的 Set-Content -Encoding utf8
-// 编辑配置文件，那些工具会写入 BOM，而 Go 的 encoding/json 不接受 BOM，
-// 会导致整个配置读不出来（程序表现为"列表空了"）。
 func stripBOM(b []byte) []byte {
 	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
 		return b[3:]
@@ -104,25 +319,69 @@ func stripBOM(b []byte) []byte {
 	return b
 }
 
-// SaveConfig 原子写入配置（先写 .tmp 再改名）。
+// SaveConfig 原子写入配置（加互斥锁 + fsync + Windows 改名重试兜底）。
 func SaveConfig(cfg Config) error {
-	cfgMu.RLock()
-	p := cfgPath
-	cfgMu.RUnlock()
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
 
+	p := cfgPath
 	if p == "" {
 		return fmt.Errorf("配置路径未初始化")
 	}
-	normalizeConfig(&cfg)
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	diskCopy := cfg
+	normalizeConfig(&diskCopy)
+	// 不把内存态 base64 图标写入 config.json
+	if len(diskCopy.Games) > 0 {
+		cleanGames := make([]Game, len(diskCopy.Games))
+		copy(cleanGames, diskCopy.Games)
+		for i := range cleanGames {
+			cleanGames[i].Icon = ""
+		}
+		diskCopy.Games = cleanGames
+	}
+
+	data, err := json.MarshalIndent(diskCopy, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+
+	tmp := p + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+
+	var renameErr error
+	for i := 0; i < 6; i++ {
+		if renameErr = os.Rename(tmp, p); renameErr == nil {
+			return nil
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+
+	if err := os.WriteFile(p, data, 0o644); err == nil {
+		_ = os.Remove(tmp)
+		return nil
+	}
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 func normalizeConfig(c *Config) {
@@ -138,6 +397,69 @@ func normalizeConfig(c *Config) {
 	if c.ESP32IP == "" {
 		c.ESP32IP = "192.168.5.86"
 	}
+	c.BlogURL = normalizeBlogBaseURL(c.BlogURL)
+	if c.BlogURL == "" {
+		c.BlogURL = defaultBlogURL
+	}
+	c.BlogToken = strings.TrimSpace(c.BlogToken)
+	c.TelemetryDeviceID = strings.TrimSpace(c.TelemetryDeviceID)
+	c.TelemetrySecret = strings.TrimSpace(c.TelemetrySecret)
+	if c.BlogIntervalSec < 5 {
+		c.BlogIntervalSec = 15
+	}
+	if c.BlogIntervalSec > 60 {
+		c.BlogIntervalSec = 60
+	}
+	if c.IdleTimeoutSec < 30 {
+		c.IdleTimeoutSec = 180
+	}
+	if c.IdleTimeoutSec > 3600 {
+		c.IdleTimeoutSec = 3600
+	}
+	if c.UploadMode != "whitelist" {
+		c.UploadMode = "blacklist"
+	}
+	if c.BlockedApps == nil {
+		c.BlockedApps = []string{}
+	}
+	if c.AllowedApps == nil {
+		c.AllowedApps = []string{}
+	}
+	if c.AppAliases == nil {
+		c.AppAliases = map[string]string{}
+	}
+	if c.AppCategories == nil {
+		c.AppCategories = map[string]string{}
+	}
+	if c.CustomCategories == nil {
+		c.CustomCategories = []CategoryDef{}
+	} else {
+		cleaned := make([]CategoryDef, 0, len(c.CustomCategories))
+		seen := map[string]bool{}
+		for _, cc := range c.CustomCategories {
+			id := strings.TrimSpace(cc.ID)
+			name := strings.TrimSpace(cc.Name)
+			if id == "" || name == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			colorHex := strings.ToUpper(strings.TrimSpace(cc.ColorHex))
+			if !isValidHexColor(colorHex) {
+				colorHex = "#3482FF"
+			}
+			cleaned = append(cleaned, CategoryDef{
+				ID:            id,
+				Name:          name,
+				ColorHex:      colorHex,
+				DefaultUpload: cc.DefaultUpload,
+				Keywords:      strings.TrimSpace(cc.Keywords),
+				Builtin:       false,
+			})
+		}
+		c.CustomCategories = cleaned
+	}
+	normalizeThemeConfig(&c.Theme)
+
 	if c.Games == nil {
 		c.Games = []Game{}
 	}
@@ -149,20 +471,38 @@ func normalizeConfig(c *Config) {
 		if g.Display == "" {
 			g.Display = sanitizeDisplay(strings.TrimSuffix(g.Process, ".exe"))
 		}
+		g.BlogName = strings.TrimSpace(g.BlogName)
+		if g.BlogName != "" && (strings.Contains(g.BlogName, "快捷方式") || strings.Contains(strings.ToLower(g.BlogName), "- shortcut")) {
+			if cleaned := cleanShortcutDisplayTitle(g.BlogName, g.Exe); cleaned != "" {
+				g.BlogName = cleaned
+			}
+		}
+		if len(g.AltExes) > 0 {
+			seenAlt := map[string]bool{}
+			if np := normPath(g.Exe); np != "" {
+				seenAlt[np] = true
+			}
+			cleanAlts := make([]string, 0, len(g.AltExes))
+			for _, ae := range g.AltExes {
+				ae = strings.TrimSpace(ae)
+				np := normPath(ae)
+				if np == "" || seenAlt[np] {
+					continue
+				}
+				seenAlt[np] = true
+				cleanAlts = append(cleanAlts, ae)
+			}
+			g.AltExes = cleanAlts
+		}
+		g.WatchDir = strings.TrimSpace(g.WatchDir)
+		if g.WatchDir == "" && g.Exe != "" {
+			g.WatchDir = inferSafeGameWatchDir(g.Exe, c.Games, g.ID)
+		}
 	}
 }
 
-// ============================================================
-// 显示名校验 —— 固件约束的唯一入口
-// ============================================================
-
-// DisplayNameMaxLen 是固件 OLED 能完整居中显示的最大字符数。
-// 依据：SmallDesktopDisplay.ino 的 oledDrawGame() 用 (128-len*8)/2 居中，
-// 字体 8px 宽 → 128/8 = 16。
 const DisplayNameMaxLen = 16
 
-// ValidateDisplay 校验显示名是否符合固件约束。
-// 返回清洗后的值与错误；err 非空表示不可保存。
 func ValidateDisplay(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -183,7 +523,6 @@ func ValidateDisplay(s string) (string, error) {
 	return s, nil
 }
 
-// sanitizeDisplay 把任意名字尽力压成合法显示名：去非 ASCII、截断、兜底。
 func sanitizeDisplay(s string) string {
 	s = strings.TrimSpace(s)
 	var b strings.Builder

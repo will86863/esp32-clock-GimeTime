@@ -9,12 +9,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ProcInfo 一个进程的名字、完整路径与启动时间。
+// ProcInfo 一个进程的名字、完整路径、父进程 PID 与启动时间。
 type ProcInfo struct {
-	Name    string
-	Path    string // 完整 exe 路径；拿不到时为空（权限不足等）
-	PID     uint32
-	Created time.Time
+	Name      string
+	Path      string // 完整 exe 路径；拿不到时为空（权限不足等）
+	PID       uint32
+	ParentPID uint32
+	Created   time.Time
 }
 
 // listProcesses 用 Toolhelp 快照枚举全部进程及其创建时间与完整路径。
@@ -41,10 +42,11 @@ func listProcesses() ([]ProcInfo, error) {
 		if name != "" {
 			if created, path, e2 := processInfo(entry.ProcessID); e2 == nil {
 				out = append(out, ProcInfo{
-					Name:    name,
-					Path:    path,
-					PID:     entry.ProcessID,
-					Created: created,
+					Name:      name,
+					Path:      path,
+					PID:       entry.ProcessID,
+					ParentPID: entry.ParentProcessID,
+					Created:   created,
 				})
 			}
 		}

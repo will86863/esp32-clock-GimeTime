@@ -8,14 +8,6 @@ import (
 
 // ============================================================
 // 监控主循环
-//
-// 每秒一次：
-//   1. 枚举进程 → 找出创建时间最晚的已添加程序（方案 A）
-//   2. 维护会话状态机（开始/切换/结束 → 落盘）
-//   3. 发 UDP：有程序跑发 running:true + 会话时长；没程序跑发 running:false + 今日总时长
-//
-// 「最后运行的程序」判定用创建时间最晚，与固件显示的语义一致：
-// 开了启动器又开游戏，OLED 显示游戏（更晚启动的那个）。
 // ============================================================
 
 var (
@@ -25,14 +17,16 @@ var (
 	monitorRunning bool
 )
 
-// monitorState 主循环私有状态。
 type monitorState struct {
-	sender  *udpSender
-	active  *activeSession
-	lastCfg Config
+	sender         *udpSender
+	blog           *blogSyncer
+	active         *activeSession
+	lastCfg        Config
+	lastSteamScan  time.Time
+	lastTickAt     time.Time
+	lastActiveSave time.Time
 }
 
-// StartMonitor 启动（或重启）监控循环。
 func StartMonitor() {
 	monitorMu.Lock()
 	if monitorRunning {
@@ -45,6 +39,8 @@ func StartMonitor() {
 	stop, done := monitorStop, monitorDone
 	monitorMu.Unlock()
 
+	startBrowserMediaBridge()
+
 	go func() {
 		defer close(done)
 		runMonitor(stop)
@@ -54,7 +50,6 @@ func StartMonitor() {
 	}()
 }
 
-// StopMonitor 停止监控循环并把进行中的会话收尾落盘。
 func StopMonitor() {
 	monitorMu.Lock()
 	stop, done, running := monitorStop, monitorDone, monitorRunning
@@ -67,7 +62,17 @@ func StopMonitor() {
 }
 
 func runMonitor(stop <-chan struct{}) {
-	st := &monitorState{sender: newUDPSender()}
+	st := &monitorState{
+		sender: newUDPSender(),
+		blog:   newBlogSyncer(),
+	}
+	defer func() {
+		flushDailyUsageDisk()
+		if st.lastCfg.DailyUploadEnabled && st.lastCfg.TelemetryDeviceID != "" && st.lastCfg.TelemetrySecret != "" {
+			_ = UploadDailyUsageToBlog(st.lastCfg, todayKey(time.Now()))
+		}
+	}()
+	defer st.blog.Close()
 	defer st.sender.Close()
 	defer st.finishActive()
 
@@ -78,8 +83,19 @@ func runMonitor(stop <-chan struct{}) {
 			log.Printf("[monitor] 读配置失败: %v", err)
 			cfg = defaultConfig()
 		}
-		st.lastCfg = cfg
 
+		// 若开启自动添加本机 Steam 游戏，启动时及每 5 分钟静默扫描一次
+		if cfg.AutoAddSteam && (st.lastSteamScan.IsZero() || time.Since(st.lastSteamScan) >= 5*time.Minute) {
+			st.lastSteamScan = time.Now()
+			if added := AutoSyncLocalSteamGames(); added > 0 {
+				log.Printf("[steam] 自动发现并加入了 %d 款新安装的本机 Steam 游戏", added)
+				if updatedCfg, e2 := LoadConfig(); e2 == nil {
+					cfg = updatedCfg
+				}
+			}
+		}
+
+		st.lastCfg = cfg
 		st.tick(cfg)
 
 		interval := time.Duration(cfg.IntervalSec) * time.Second
@@ -95,49 +111,86 @@ func runMonitor(stop <-chan struct{}) {
 	}
 }
 
-// tick 执行一轮采样 + 发送。
 func (st *monitorState) tick(cfg Config) {
 	now := time.Now()
+
+	// 计算本轮真实流逝秒数：若跨度 > 15s（说明电脑刚从休眠/睡眠唤醒），不把休眠时间虚增进任何游戏或软件时长
+	var deltaSec int64
+	if st.lastTickAt.IsZero() {
+		deltaSec = int64(cfg.IntervalSec)
+		if deltaSec < 1 {
+			deltaSec = 1
+		}
+	} else {
+		elapsed := now.Sub(st.lastTickAt)
+		if elapsed > 15*time.Second || elapsed <= 0 {
+			deltaSec = 1
+		} else {
+			deltaSec = int64(elapsed.Seconds() + 0.5)
+			if deltaSec < 1 {
+				deltaSec = 1
+			}
+			if deltaSec > 15 {
+				deltaSec = 15
+			}
+		}
+	}
+	st.lastTickAt = now
 
 	procs, err := listProcesses()
 	var game *Game
 	var proc *ProcInfo
+	var runningInsts []runningGameInst
 	if err == nil {
 		game, proc = pickLatest(cfg.Games, procs)
+		runningInsts = findRunningMonitoredGameInstances(cfg.Games, procs)
 	}
 
-	// ---- 会话状态机 ----
-	//
-	// 会话身份 = 显示的游戏（GameID） + 具体那个进程实例（PID）。
-	// 用 PID 而不是进程名判断「重启过」：同引擎的不同游戏进程名完全一样
-	// （都叫 SiglusEngine.exe），按名字比会把「切换游戏」误判成「没变」，
-	// 导致切换后仍在给旧游戏计时。
 	if game != nil && proc != nil {
 		switch {
 		case st.active == nil || st.active.GameID != game.ID:
-			// 换游戏：结束旧的，开启新的
 			st.finishActive()
 			st.startActive(game, proc)
 		case st.active.PID != proc.PID:
-			// 同一个游戏重启了（新进程）：按新进程重开
-			st.finishActive()
-			st.startActive(game, proc)
+			// 若是同一款游戏在一次启动中从「启动器壳进程」无缝切换到「真实游戏主程序」（间隔 <= 120s），
+			// 直接在同一会话上平滑过户 PID，不切碎会话时长！
+			if now.Sub(st.active.Start) <= 120*time.Second && isLikelyLauncherExe(st.active.Process, 0) && !isLikelyLauncherExe(proc.Name, 0) {
+				log.Printf("[session] 启动器已移交真实游戏主进程 %s -> %s (pid %d -> %d)，无缝续接会话",
+					st.active.Process, proc.Name, st.active.PID, proc.PID)
+				st.active.PID = proc.PID
+				st.active.Process = proc.Name
+			} else if proc.PID != 1 { // PID=1 为 Steam RunningAppID 虚拟占位，若已有真实会话不反复重置
+				st.finishActive()
+				st.startActive(game, proc)
+			}
+		}
+		if st.active != nil {
+			st.active.ActiveSec += deltaSec
+			if st.lastActiveSave.IsZero() || now.Sub(st.lastActiveSave) >= 15*time.Second {
+				st.lastActiveSave = now
+				writeActive(&activeSnapshot{
+					GameID:    st.active.GameID,
+					Process:   st.active.Process,
+					Display:   game.Display,
+					Start:     st.active.Start.Unix(),
+					ActiveSec: st.active.ActiveSec,
+				})
+			}
 		}
 	} else {
 		st.finishActive()
 	}
 
-	// ---- 组装 UDP 载荷 ----
 	var payload udpPayload
 	if st.active != nil && game != nil {
+		up := sessionUp(st.active, now)
 		payload = udpPayload{
 			Running: true,
 			Name:    game.Display,
-			Up:      sessionUp(st.active, now),
-			Today:   TodayTotalSeconds() + sessionUp(st.active, now),
+			Up:      up,
+			Today:   TodayTotalExcluding(st.active.GameID, st.active.Process, st.active.Start.Unix()) + up,
 		}
 	} else {
-		// 无程序运行：发今日总时长，固件会显示 TODAY TOTAL
 		payload = udpPayload{
 			Running: false,
 			Name:    "",
@@ -148,14 +201,82 @@ func (st *monitorState) tick(cfg Config) {
 
 	sendErr := st.sender.Send(cfg.Target(), payload)
 
-	// ---- 更新前端状态 ----
+	// 累计每日记录：监控游戏完全对齐 Steam 按进程运行计，普通软件按前台窗口计，总时长墙钟去重
+	var curWatching *NowWatching
+	if st.blog != nil {
+		curWatching = st.blog.CurrentWatching()
+	}
+	recordDailyUsageTick(cfg, deltaSec, runningInsts, curWatching)
+
+	var curIcon, curBlogName string
+	if payload.Running && game != nil {
+		curIcon = iconDataURL(game.Exe)
+		if curIcon == "" && proc != nil && proc.Path != "" {
+			curIcon = iconDataURL(proc.Path)
+		}
+		if len(curIcon) > 128000 {
+			curIcon = ""
+		}
+		curBlogName = game.BlogName
+	}
+
+	// 非阻塞投递博客状态快照
+	if st.blog != nil {
+		bs := blogSnapshot{
+			Enabled:              cfg.BlogSyncEnabled,
+			URL:                  cfg.BlogURL,
+			Token:                cfg.BlogToken,
+			IntervalSec:          cfg.BlogIntervalSec,
+			SyncMusic:            cfg.SyncMusic,
+			IgnoreBrowserMusic:   cfg.IgnoreBrowserMusic,
+			SyncVideo:            cfg.SyncVideo,
+			VideoOnlyKnownSites:  cfg.VideoOnlyKnownSites,
+			HideVideoTitleOnBlog: cfg.HideVideoTitleOnBlog,
+			Running:              payload.Running,
+			GameSyncBlog:         true,
+			UpSeconds:            payload.Up,
+			TodaySeconds:         payload.Today,
+		}
+		if payload.Running && game != nil {
+			bs.GameSyncBlog = game.ShouldSyncBlog()
+			bs.GameID = game.ID
+			bs.AppID = game.AppID
+			bs.IconBase64 = curIcon
+			if game.BlogName != "" {
+				bs.Display = game.BlogName
+			} else {
+				bs.Display = game.Display
+			}
+			if proc != nil && proc.Name != "" {
+				bs.Process = proc.Name
+			} else {
+				bs.Process = game.Process
+			}
+		}
+		st.blog.Update(bs)
+	}
+
+	// 读取今日屏幕时长快照给概览页
+	todayKeyStr := todayKey(now)
+	var screenSec, mediaSec int64
+	usageMu.Lock()
+	if d := usageStore.Days[todayKeyStr]; d != nil {
+		screenSec = d.TotalSeconds
+		mediaSec = d.MediaSeconds
+	}
+	usageMu.Unlock()
+
 	setLive(func(l *LiveStatus) {
 		l.Running = payload.Running
 		l.Today = payload.Today
 		l.Target = cfg.Target()
 		l.Autostart = cfg.Autostart
+		l.DailyScreenSeconds = screenSec
+		l.DailyMediaSeconds = mediaSec
 		if payload.Running {
 			l.Name = payload.Name
+			l.BlogName = curBlogName
+			l.GameIcon = curIcon
 			l.Up = payload.Up
 			l.ExeName = ""
 			if proc != nil {
@@ -163,6 +284,8 @@ func (st *monitorState) tick(cfg Config) {
 			}
 		} else {
 			l.Name = ""
+			l.BlogName = ""
+			l.GameIcon = ""
 			l.Up = 0
 			l.ExeName = ""
 		}
@@ -177,24 +300,33 @@ func (st *monitorState) tick(cfg Config) {
 	})
 }
 
-// startActive 开启新会话。
 func (st *monitorState) startActive(g *Game, p *ProcInfo) {
-	st.active = &activeSession{
-		GameID:  g.ID,
-		Process: p.Name,
-		PID:     p.PID,
-		Start:   p.Created,
+	var resumedSec int64
+	if snap := loadActiveSnapshot(); snap != nil && snap.GameID == g.ID && snap.Start == p.Created.Unix() && snap.ActiveSec > 0 {
+		resumedSec = snap.ActiveSec
 	}
+	st.active = &activeSession{
+		GameID:    g.ID,
+		Process:   p.Name,
+		PID:       p.PID,
+		Start:     p.Created,
+		ActiveSec: resumedSec,
+	}
+	st.lastActiveSave = time.Now()
 	writeActive(&activeSnapshot{
-		GameID:  g.ID,
-		Process: p.Name,
-		Display: g.Display,
-		Start:   p.Created.Unix(),
+		GameID:    g.ID,
+		Process:   p.Name,
+		Display:   g.Display,
+		Start:     p.Created.Unix(),
+		ActiveSec: resumedSec,
 	})
-	log.Printf("[session] 开始 %s (%s pid=%d) 起于 %s", g.Display, p.Name, p.PID, p.Created.Format("15:04:05"))
+	if resumedSec > 0 {
+		log.Printf("[session] 续接 %s (%s pid=%d) 已累计 %s", g.Display, p.Name, p.PID, fmtDuration(resumedSec))
+	} else {
+		log.Printf("[session] 开始 %s (%s pid=%d) 起于 %s", g.Display, p.Name, p.PID, p.Created.Format("15:04:05"))
+	}
 }
 
-// finishActive 结束当前会话并落盘。
 func (st *monitorState) finishActive() {
 	if st.active == nil {
 		return
@@ -220,7 +352,6 @@ func (st *monitorState) finishActive() {
 	log.Printf("[session] 结束 %s 时长 %s", rec.Display, fmtDuration(dur))
 }
 
-// displayOf 按 Game.ID 取当前显示名（改名后仍能对上）。
 func displayOf(gameID string) string {
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -234,7 +365,6 @@ func displayOf(gameID string) string {
 	return ""
 }
 
-// fmtDuration 把秒格式化成 1h02m03s。
 func fmtDuration(sec int64) string {
 	if sec < 0 {
 		sec = 0

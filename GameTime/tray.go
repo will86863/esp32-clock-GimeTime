@@ -47,7 +47,7 @@ func onTrayReady() {
 		systray.SetIcon(trayIcon)
 	}
 	systray.SetTitle("GameTime")
-	systray.SetTooltip("GameTime · 游戏时长监控")
+	systray.SetTooltip("GameTime · 桌面使用与小屏同步")
 
 	mOpen := systray.AddMenuItem("打开主界面", "显示 GameTime 窗口")
 	systray.AddSeparator()

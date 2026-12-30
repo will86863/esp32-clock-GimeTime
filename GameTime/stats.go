@@ -30,12 +30,13 @@ type SessionRecord struct {
 }
 
 // activeSnapshot 落盘用的「进行中会话」快照。
-// 作用：程序被强杀后重启，能把上一次未收尾的会话补记完整。
+// 作用：程序被强杀或重启后，若游戏仍在运行则无缝续接 ActiveSec；若已退出则补记完整会话。
 type activeSnapshot struct {
-	GameID  string `json:"game_id"`
-	Process string `json:"process"`
-	Display string `json:"display"`
-	Start   int64  `json:"start"`
+	GameID    string `json:"game_id"`
+	Process   string `json:"process"`
+	Display   string `json:"display"`
+	Start     int64  `json:"start"`
+	ActiveSec int64  `json:"active_sec,omitempty"`
 }
 
 var (
@@ -53,6 +54,40 @@ func initStats() {
 	activePth = filepath.Join(dir, "session_active.json")
 	recoverOrphanSession()
 	_ = loadSessions()
+}
+
+func sessionDedupKey(r SessionRecord) string {
+	k := r.GameID
+	if k == "" {
+		k = r.Process
+	}
+	return k
+}
+
+// dedupSessions 按 (game_id/process, start) 去重，保留同一次进程会话中时长最长的一条，
+// 防止软件在游戏运行期间重启时重复累计同一进程会话。
+func dedupSessions(raw []SessionRecord) []SessionRecord {
+	if len(raw) <= 1 {
+		return raw
+	}
+	type kpair struct {
+		key   string
+		start int64
+	}
+	idxByKey := make(map[kpair]int, len(raw))
+	out := make([]SessionRecord, 0, len(raw))
+	for _, r := range raw {
+		kp := kpair{key: sessionDedupKey(r), start: r.Start}
+		if prevIdx, ok := idxByKey[kp]; ok {
+			if r.Dur >= out[prevIdx].Dur {
+				out[prevIdx] = r
+			}
+			continue
+		}
+		idxByKey[kp] = len(out)
+		out = append(out, r)
+	}
+	return out
 }
 
 // loadSessions 全量读入内存。
@@ -89,6 +124,7 @@ func loadSessions() error {
 		}
 		out = append(out, r)
 	}
+	out = dedupSessions(out)
 	sessionsMu.Lock()
 	sessions = out
 	sessionsOK = true
@@ -106,7 +142,20 @@ func appendSession(r SessionRecord) {
 	}
 
 	sessionsMu.Lock()
-	sessions = append(sessions, r)
+	updated := false
+	rk := sessionDedupKey(r)
+	for i := len(sessions) - 1; i >= 0; i-- {
+		if sessions[i].Start == r.Start && sessionDedupKey(sessions[i]) == rk {
+			if r.Dur >= sessions[i].Dur {
+				sessions[i] = r
+			}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		sessions = append(sessions, r)
+	}
 	sessionsMu.Unlock()
 
 	storeMu.Lock()
@@ -136,12 +185,29 @@ func writeActive(s *activeSnapshot) {
 	_ = os.WriteFile(activePth, b, 0o644)
 }
 
+// loadActiveSnapshot 读取当前落盘的进行中会话快照（不删除）。
+func loadActiveSnapshot() *activeSnapshot {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	if activePth == "" {
+		return nil
+	}
+	data, err := os.ReadFile(activePth)
+	if err != nil {
+		return nil
+	}
+	var s activeSnapshot
+	if json.Unmarshal(data, &s) != nil || s.Start <= 0 {
+		return nil
+	}
+	return &s
+}
+
 // recoverOrphanSession 处理上次异常退出留下的进行中会话。
 //
-// 场景：上位机被强杀 / 断电，session_active.json 还在。
-// 做法：用快照里的 start 到「现在」补一条记录。
-// 注意：如果进程其实早退出了，这段会被多算 —— 但相比丢整段会话，
-// 用户明确更在意「不丢时长」，故取此策略。
+// 若快照对应的游戏进程此刻仍在运行（同 GameID + 同 Start），不提前结单，
+// 保留 session_active.json 交由监控循环无缝续接 ActiveSec；
+// 仅当进程已退出时，优先使用落盘的 ActiveSec 补记一条完整会话。
 func recoverOrphanSession() {
 	data, err := os.ReadFile(activePth)
 	if err != nil {
@@ -152,15 +218,33 @@ func recoverOrphanSession() {
 		_ = os.Remove(activePth)
 		return
 	}
+
+	// 检查该进程此刻是否仍在运行：若仍在跑则保留快照供 monitor 无缝续接
+	if cfg, err := LoadConfig(); err == nil {
+		if procs, err2 := listProcesses(); err2 == nil {
+			m := buildMatcher(cfg.Games)
+			for i := range procs {
+				g := m.match(&procs[i])
+				if g != nil && g.ID == s.GameID && procs[i].Created.Unix() == s.Start {
+					return
+				}
+			}
+		}
+	}
+
 	now := time.Now().Unix()
+	dur := s.ActiveSec
+	if dur <= 0 {
+		dur = now - s.Start
+	}
 	// 上限 24 小时，防止时钟错乱产生荒谬数据
-	if dur := now - s.Start; dur > 0 && dur <= 24*3600 {
+	if dur > 0 && dur <= 24*3600 {
 		appendSession(SessionRecord{
 			GameID:  s.GameID,
 			Process: s.Process,
 			Display: s.Display,
 			Start:   s.Start,
-			End:     now,
+			End:     s.Start + dur,
 			Dur:     dur,
 			Day:     todayKey(time.Unix(s.Start, 0)),
 		})
@@ -180,11 +264,13 @@ type DayTotal struct {
 
 // GameTotal 某个程序的合计。
 type GameTotal struct {
-	GameID  string `json:"game_id"`
-	Display string `json:"display"`
-	Process string `json:"process"`
-	Total   int64  `json:"total"`
-	Runs    int    `json:"runs"`
+	GameID   string `json:"game_id"`
+	Display  string `json:"display"`
+	BlogName string `json:"blog_name,omitempty"`
+	Process  string `json:"process"`
+	Icon     string `json:"icon,omitempty"`
+	Total    int64  `json:"total"`
+	Runs     int    `json:"runs"`
 }
 
 // StatsResult 统计页需要的全部数据。
@@ -210,6 +296,16 @@ func QueryStats(days int) StatsResult {
 
 	res := StatsResult{Today: []GameTotal{}, Days: []DayTotal{}, Recent: []SessionRecord{}}
 
+	cfg, _ := LoadConfig()
+	gameMetaByID := map[string]Game{}
+	gameMetaByProc := map[string]Game{}
+	for _, g := range cfg.Games {
+		gameMetaByID[g.ID] = g
+		if g.Process != "" {
+			gameMetaByProc[g.Process] = g
+		}
+	}
+
 	// 今日按程序聚合
 	byGame := map[string]*GameTotal{}
 	for _, s := range all {
@@ -223,6 +319,13 @@ func QueryStats(days int) StatsResult {
 		gt, ok := byGame[key]
 		if !ok {
 			gt = &GameTotal{GameID: s.GameID, Display: s.Display, Process: s.Process}
+			if gm, hit := gameMetaByID[s.GameID]; hit {
+				gt.BlogName = gm.BlogName
+				gt.Icon = iconDataURL(gm.Exe)
+			} else if gm, hit := gameMetaByProc[s.Process]; hit {
+				gt.BlogName = gm.BlogName
+				gt.Icon = iconDataURL(gm.Exe)
+			}
 			byGame[key] = gt
 		}
 		gt.Total += s.Dur
@@ -264,14 +367,27 @@ func QueryStats(days int) StatsResult {
 
 // TodayTotalSeconds 返回今日已添加程序的合计秒数（发给 ESP32 的 today 字段）。
 func TodayTotalSeconds() int64 {
+	return TodayTotalExcluding("", "", 0)
+}
+
+// TodayTotalExcluding 返回今日已添加程序的合计秒数，同时排除正在运行中的同一次进程会话（避免与实时 up 重复累加）。
+func TodayTotalExcluding(excludeGameID, excludeProcess string, excludeStart int64) int64 {
 	sessionsMu.RLock()
 	defer sessionsMu.RUnlock()
 	today := todayKey(time.Now())
+	exKey := excludeGameID
+	if exKey == "" {
+		exKey = excludeProcess
+	}
 	var sum int64
 	for _, s := range sessions {
-		if s.Day == today {
-			sum += s.Dur
+		if s.Day != today {
+			continue
 		}
+		if excludeStart > 0 && s.Start == excludeStart && sessionDedupKey(s) == exKey {
+			continue
+		}
+		sum += s.Dur
 	}
 	return sum
 }

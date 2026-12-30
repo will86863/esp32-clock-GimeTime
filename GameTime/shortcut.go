@@ -382,9 +382,12 @@ type ResolveResult struct {
 	Kind       PathKind       `json:"kind"`
 	Input      string         `json:"input"`
 	Exe        string         `json:"exe"`
+	AltExes    []string       `json:"alt_exes,omitempty"`
+	WatchDir   string         `json:"watch_dir,omitempty"`
 	Steam      *SteamGame     `json:"steam"`
 	Candidates []ExeCandidate `json:"candidates"`
 	Suggested  string         `json:"suggested"`
+	BlogName   string         `json:"blog_name,omitempty"`
 	Message    string         `json:"message"`
 	Error      string         `json:"error"`
 }
@@ -424,23 +427,31 @@ func ResolvePath(p string) ResolveResult {
 
 	switch kind {
 	case KindDir:
-		res.Error = "拖进来的是文件夹。请拖入程序的 .exe，或桌面上的快捷方式（.lnk / Steam 的 .url）。"
+		cands := ScanDirExeCandidates(p, 20)
+		if len(cands) == 0 {
+			res.Error = "该文件夹内没有找到可执行程序 (.exe)。"
+			return res
+		}
+		res.Candidates = cands
+		res.Exe = cands[0].Path
+		res.WatchDir = p
+		folderName := filepath.Base(p)
+		res.BlogName = folderName
+		res.Suggested = suggestOLEDName(folderName, cands[0].Name)
+		res.Message = fmt.Sprintf("已扫描文件夹「%s」，自动定位游戏主程序并开启全目录进程追踪。", folderName)
 		return res
 
 	case KindUnknown:
-		res.Error = "无法识别这个文件。支持 .exe、.lnk（快捷方式）、.url（Steam 快捷方式）。"
+		res.Error = "无法识别这个文件。支持 .exe、.lnk（快捷方式）、.url（Steam 快捷方式）或直接拖入游戏文件夹。"
 		return res
 
 	case KindExe:
-		res.Exe = p
-		res.Suggested = sanitizeDisplay(strings.TrimSuffix(filepath.Base(p), ".exe"))
-		res.Message = "已添加可执行文件"
-		return res
+		return enrichResolvedExe(p, "", &res)
 
 	case KindLnk:
 		target, err := resolveLnk(p)
 		if err != nil || target == "" {
-			res.Error = fmt.Sprintf("解析快捷方式失败：%v。可以改用「选择程序…」直接选 exe。", err)
+			res.Error = fmt.Sprintf("解析快捷方式失败：%v。可以改用「浏览文件…」直接选 exe 或拖入游戏文件夹。", err)
 			return res
 		}
 		if strings.EqualFold(filepath.Ext(target), ".url") {
@@ -455,10 +466,11 @@ func ResolvePath(p string) ResolveResult {
 			res.Error = fmt.Sprintf("快捷方式指向的不是 exe：%s", target)
 			return res
 		}
-		res.Exe = target
-		res.Suggested = sanitizeDisplay(strings.TrimSuffix(filepath.Base(target), ".exe"))
-		res.Message = "已从快捷方式解析到程序"
-		return res
+		shortcutTitle := cleanShortcutDisplayTitle(
+			strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)),
+			target,
+		)
+		return enrichResolvedExe(target, shortcutTitle, &res)
 
 	case KindURL:
 		return resolveSteamShortcut(p, p, &res)
@@ -484,6 +496,7 @@ func resolveSteamShortcut(origPath, urlPath string, res *ResolveResult) ResolveR
 	game := LookupSteamApp(appid)
 	res.Steam = game
 	if game.Name != "" {
+		res.BlogName = game.Name
 		res.Suggested = sanitizeDisplay(game.Name)
 	}
 
@@ -493,22 +506,129 @@ func resolveSteamShortcut(origPath, urlPath string, res *ResolveResult) ResolveR
 		return *res
 	}
 
+	res.WatchDir = game.FullPath
 	res.Candidates = ListExeCandidates(game, 20)
 	switch {
 	case len(res.Candidates) == 0:
 		res.Message = fmt.Sprintf("识别到「%s」，但安装目录里没找到 exe，请手动选择。", game.Name)
 	case len(res.Candidates) == 1:
 		res.Exe = res.Candidates[0].Path
-		res.Message = fmt.Sprintf("识别到「%s」，目录里只有一个 exe，已自动选中。", game.Name)
+		res.Message = fmt.Sprintf("识别到「%s」，目录里只有一个 exe，已自动选中并绑定游戏目录。", game.Name)
 	default:
+		if res.Candidates[0].Preferred {
+			res.Exe = res.Candidates[0].Path
+		}
 		if RunningAppID() == appid {
-			res.Message = fmt.Sprintf("识别到「%s」，Steam 显示它正在运行。请确认哪个是主程序。", game.Name)
+			res.Message = fmt.Sprintf("识别到「%s」，Steam 显示它正在运行，已预选主程序（可切换）。", game.Name)
 		} else {
-			res.Message = fmt.Sprintf("识别到「%s」，目录里有 %d 个 exe，请选择主程序（已按可能性排序）。",
+			res.Message = fmt.Sprintf("识别到「%s」，已从 %d 个候选中自动预选主程序并开启目录追踪。",
 				game.Name, len(res.Candidates))
 		}
 	}
 	return *res
+}
+
+func enrichResolvedExe(exePath, hintTitle string, res *ResolveResult) ResolveResult {
+	res.Exe = exePath
+	watchDir := inferStandaloneGameRoot(exePath)
+	res.WatchDir = watchDir
+
+	baseTitle := strings.TrimSpace(hintTitle)
+	if baseTitle == "" {
+		baseTitle = friendlyNameForExe(exePath, filepath.Base(exePath), nil)
+	}
+	res.BlogName = baseTitle
+	res.Suggested = suggestOLEDName(baseTitle, filepath.Base(exePath))
+
+	// 若选中的 exe 是启动器/引导壳，或所在游戏专属目录内有子目录真实主程序（如 Unreal Shipping / HoYoPlay games\*），自动扫描全部候选！
+	scanRoot := watchDir
+	if scanRoot == "" {
+		// 即便顶层是共享启动器目录（如 HoYoPlay），若选中的本身是启动器，也向下扫出其管理的真实游戏供直接选择
+		if isLikelyLauncherExe(exePath, 0) {
+			dir := filepath.Dir(exePath)
+			if !isBroadSystemOrCollectionDir(dir) {
+				scanRoot = dir
+			}
+		}
+	}
+
+	if scanRoot != "" {
+		cands := ScanDirExeCandidates(scanRoot, 20)
+		if len(cands) > 1 {
+			res.Candidates = cands
+			if isLikelyLauncherExe(exePath, 0) && len(cands) > 0 && cands[0].Preferred && normPath(cands[0].Path) != normPath(exePath) {
+				// 自动切到真实游戏主程序，同时把原启动器记入 AltExes！
+				res.AltExes = []string{exePath}
+				res.Exe = cands[0].Path
+				// 重新为真实游戏主程序推导更精准的专属目录（例如从 HoYoPlay\launcher.exe 收敛到 HoYoPlay\games\Star Rail Games）
+				if subWatch := inferStandaloneGameRoot(res.Exe); subWatch != "" {
+					res.WatchDir = subWatch
+				}
+				if hintTitle == "" || strings.Contains(strings.ToLower(hintTitle), "launcher") || strings.Contains(hintTitle, "启动器") {
+					res.BlogName = friendlyNameForExe(res.Exe, filepath.Base(res.Exe), nil)
+					res.Suggested = suggestOLEDName(res.BlogName, filepath.Base(res.Exe))
+				}
+				res.Message = fmt.Sprintf("检测到「%s」是启动器/引导程序，已自动定位真实游戏本体「%s」并开启目录级追踪（不通过启动器运行也能准确记录）。",
+					filepath.Base(exePath), filepath.Base(res.Exe))
+				return *res
+			}
+		}
+	}
+
+	if res.WatchDir != "" {
+		res.Message = "已解析程序并绑定游戏目录（同目录下子进程或非启动器直启均可自动识别）"
+	} else {
+		res.Message = "已解析可执行文件"
+	}
+	return *res
+}
+
+// cleanShortcutDisplayTitle 剥离 Windows 快捷方式默认生成的「.exe - 快捷方式 / - Shortcut」后缀；
+// 若剥离后仅仅等于裸 exe 文件名（如 LOOPERS PLUS_chs），优先回退到游戏专属文件夹名（如 LOOPERS PLUS）。
+func cleanShortcutDisplayTitle(rawTitle, targetExe string) string {
+	s := stripWindowsShortcutNoise(rawTitle)
+	if s == "" {
+		return ""
+	}
+	if targetExe != "" {
+		exeStem := strings.TrimSuffix(filepath.Base(targetExe), filepath.Ext(targetExe))
+		if strings.EqualFold(s, exeStem) {
+			if root := inferStandaloneGameRoot(targetExe); root != "" {
+				folder := strings.TrimSpace(filepath.Base(root))
+				if folder != "" && !strings.EqualFold(folder, "bin") && !strings.EqualFold(folder, "game") {
+					return folder
+				}
+			}
+		}
+	}
+	return s
+}
+
+func stripWindowsShortcutNoise(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, suf := range []string{
+		" - 快捷方式",
+		"- 快捷方式",
+		" -快捷方式",
+		"_快捷方式",
+		" 的快捷方式",
+		" - Shortcut",
+		"- Shortcut",
+	} {
+		if len(s) > len(suf) && strings.EqualFold(s[len(s)-len(suf):], suf) {
+			s = strings.TrimSpace(s[:len(s)-len(suf)])
+			break
+		}
+	}
+	for _, ext := range []string{".lnk", ".url", ".exe"} {
+		if len(s) > len(ext) && strings.EqualFold(s[len(s)-len(ext):], ext) {
+			s = strings.TrimSpace(s[:len(s)-len(ext)])
+		}
+	}
+	return s
 }
 
 func fallbackStr(s, def string) string {

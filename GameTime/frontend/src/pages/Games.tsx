@@ -1,117 +1,40 @@
 import React from 'react'
 import {
-  makeStyles,
-  tokens,
-  Text,
-  Button,
-  Input,
-  Field,
-  Dialog,
-  DialogSurface,
-  DialogTitle,
-  DialogBody,
-  DialogContent,
-  DialogActions,
-  Table,
-  TableHeader,
-  TableRow,
-  TableHeaderCell,
-  TableBody,
-  TableCell,
-  TableCellLayout,
-  Badge,
-  Spinner,
-  Divider,
-  Tooltip,
-} from '@fluentui/react-components'
-import {
-  Add24Regular,
-  FolderOpen24Regular,
-  Delete24Regular,
-  Edit24Regular,
-  Checkmark24Regular,
-  Open24Regular,
-} from '@fluentui/react-icons'
-import {
   App as api,
   Config,
+  DiscoveredApp,
+  ExeCandidate,
   Game,
   LiveStatus,
   ResolveResult,
-  ExeCandidate,
-  registerFileDrop,
 } from '../api'
-import { checkDisplay, DISPLAY_MAX } from '../util'
-
-const useStyles = makeStyles({
-  wrap: { display: 'flex', flexDirection: 'column', gap: '16px' },
-  head: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: '12px',
-  },
-  actions: { display: 'flex', gap: '8px', alignItems: 'center' },
-  dropZone: {
-    border: `2px dashed ${tokens.colorNeutralStroke1}`,
-    borderRadius: tokens.borderRadiusXLarge,
-    padding: '28px 20px',
-    textAlign: 'center',
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    gap: '10px',
-    transition: 'all .15s ease',
-    backgroundColor: tokens.colorNeutralBackground2,
-  },
-  dropZoneActive: {
-    border: `2px dashed ${tokens.colorBrandStroke1}`,
-    backgroundColor: tokens.colorBrandBackground2,
-  },
-  // 固定布局：避免长路径把列撑开、让输入框互相压住
-  table: { tableLayout: 'fixed' },
-  nameCell: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 },
-  nameText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  path: {
-    fontSize: '12px',
-    color: tokens.colorNeutralForeground3,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  candRow: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '12px',
-    padding: '10px 12px',
-    borderRadius: tokens.borderRadiusMedium,
-    border: `1px solid ${tokens.colorNeutralStroke2}`,
-    cursor: 'pointer',
-    marginBottom: '8px',
-  },
-  candRowSel: {
-    border: `2px solid ${tokens.colorBrandStroke1}`,
-    backgroundColor: tokens.colorBrandBackground2,
-  },
-  candIcon: { width: '32px', height: '32px', flexShrink: 0 },
-  candMeta: { flex: 1, minWidth: 0 },
-  candName: { fontWeight: 600, wordBreak: 'break-all' },
-  empty: {
-    padding: '48px 20px',
-    textAlign: 'center',
-    color: tokens.colorNeutralForeground3,
-  },
-})
+import { Icons } from '../components/Icons'
+import {
+  AppIconAvatar,
+  GlassDialog,
+  GlassTopAppBar,
+  MiuixCard,
+  MiuixInput,
+  MiuixSwitch,
+  SwitchPreference,
+  TabRowWithContour,
+} from '../components/MiuixKit'
+import { checkDisplay, DISPLAY_MAX, fmtHMS } from '../util'
 
 type AddState = {
   open: boolean
   loading: boolean
   result: ResolveResult | null
   exe: string
+  altExes: string[]
+  watchDir: string
+  enableDirTrack: boolean
   display: string
+  blogName: string
   steamName: string
   appid: string
   source: string
+  message: string
   error: string
 }
 
@@ -120,44 +43,107 @@ const emptyAdd: AddState = {
   loading: false,
   result: null,
   exe: '',
+  altExes: [],
+  watchDir: '',
+  enableDirTrack: true,
   display: '',
+  blogName: '',
   steamName: '',
   appid: '',
   source: '',
+  message: '',
   error: '',
 }
 
-export default function GamesPage({
+type DiscoverTab = 'running' | 'steam' | 'installed'
+
+export default function GamesMonitorPage({
   config,
   live,
+  pendingDropPath,
+  onConsumeDropPath,
   onChanged,
   notify,
 }: {
   config: Config | null
   live: LiveStatus | null
+  pendingDropPath: string | null
+  onConsumeDropPath: () => void
   onChanged: () => Promise<void> | void
   notify: (t: string, b: string, i?: 'success' | 'error' | 'info') => void
 }) {
-  const s = useStyles()
   const [add, setAdd] = React.useState<AddState>(emptyAdd)
-  const [dragOver, setDragOver] = React.useState(false)
   const [busy, setBusy] = React.useState('')
+  const [filterQ, setFilterQ] = React.useState('')
 
-  // 改名弹窗（取代原来的行内编辑）
-  // 为什么改弹窗：行内用 Field 会在下方渲染校验提示文字，把行高撑大、
-  // 和下一行内容重叠。弹窗有独立空间，输入框不会再互相压住。
-  const [rename, setRename] = React.useState<Game | null>(null)
-  const [renameVal, setRenameVal] = React.useState('')
+  // 快速发现程序批量导入弹窗
+  const [discOpen, setDiscOpen] = React.useState(false)
+  const [discTab, setDiscTab] = React.useState<DiscoverTab>('running')
+  const [discLoading, setDiscLoading] = React.useState(false)
+  const [discItems, setDiscItems] = React.useState<DiscoveredApp[]>([])
+  const [discQuery, setDiscQuery] = React.useState('')
+  const [discSelected, setDiscSelected] = React.useState<Record<string, boolean>>({})
+
+  // 编辑与主程序重选弹窗（支持为旧启动器条目重新扫描并切换为真实游戏本体）
+  const [editing, setEditing] = React.useState<Game | null>(null)
+  const [editOled, setEditOled] = React.useState('')
+  const [editBlogName, setEditBlogName] = React.useState('')
+  const [editExe, setEditExe] = React.useState('')
+  const [editDirTrack, setEditDirTrack] = React.useState(true)
+  const [editCandidates, setEditCandidates] = React.useState<ExeCandidate[]>([])
+  const [editScanning, setEditScanning] = React.useState(false)
 
   const games = config?.games ?? []
 
-  // ---------- 添加：文件对话框 ----------
+  const applyResolve = React.useCallback((r: ResolveResult) => {
+    const cands = r.candidates ?? []
+    let exe = r.exe || ''
+    if (!exe && cands.length >= 1) exe = cands[0].path
+    setAdd({
+      open: true,
+      loading: false,
+      result: r,
+      exe,
+      altExes: r.alt_exes || [],
+      watchDir: r.watch_dir || '',
+      enableDirTrack: Boolean(r.watch_dir && r.watch_dir !== '-'),
+      display: r.suggested || '',
+      blogName: r.blog_name || r.steam?.name || '',
+      steamName: r.steam?.name || '',
+      appid: r.steam?.appid || '',
+      source: r.steam ? 'steam' : r.kind,
+      message: r.message || '',
+      error: r.error || '',
+    })
+  }, [])
+
+  const resolveAndOpen = React.useCallback(
+    async (path: string) => {
+      setAdd({ ...emptyAdd, open: true, loading: true })
+      try {
+        const r = await api.resolvePath(path)
+        applyResolve(r)
+      } catch (e: any) {
+        setAdd({ ...emptyAdd, open: true, error: String(e?.message ?? e) })
+      }
+    },
+    [applyResolve],
+  )
+
+  // 响应全局拖入的 .exe / .lnk / .url / 游戏文件夹
+  React.useEffect(() => {
+    if (!pendingDropPath) return
+    const p = pendingDropPath
+    onConsumeDropPath()
+    void resolveAndOpen(p)
+  }, [pendingDropPath, onConsumeDropPath, resolveAndOpen])
+
   const pickFile = async () => {
     setAdd({ ...emptyAdd, open: true, loading: true })
     try {
       const r = await api.pickFile()
       if (!r || (!r.error && !r.exe && !r.steam)) {
-        setAdd(emptyAdd) // 用户取消
+        setAdd(emptyAdd)
         return
       }
       applyResolve(r)
@@ -166,98 +152,89 @@ export default function GamesPage({
     }
   }
 
-  const resolveAndOpen = React.useCallback(async (path: string) => {
+  const pickFolder = async () => {
     setAdd({ ...emptyAdd, open: true, loading: true })
     try {
-      const r = await api.resolvePath(path)
+      const r = await api.pickGameFolder()
+      if (!r || (!r.error && !r.exe && !(r.candidates && r.candidates.length))) {
+        setAdd(emptyAdd)
+        return
+      }
       applyResolve(r)
     } catch (e: any) {
       setAdd({ ...emptyAdd, open: true, error: String(e?.message ?? e) })
     }
-  }, [])
-
-  const applyResolve = (r: ResolveResult) => {
-    const cands = r.candidates ?? []
-    let exe = r.exe || ''
-    if (!exe && cands.length === 1) exe = cands[0].path
-    setAdd({
-      open: true,
-      loading: false,
-      result: r,
-      exe,
-      display: r.suggested || '',
-      steamName: r.steam?.name || '',
-      appid: r.steam?.appid || '',
-      source: r.steam ? 'steam' : r.kind,
-      error: r.error || '',
-    })
-    // 延迟确认弹窗是否真的出现在 DOM 里
-    window.setTimeout(() => {
-      try {
-        const n = document.querySelectorAll('[role="dialog"]').length
-        void window.go?.main?.App?.LogFromFrontend?.('dialog', '弹窗数=' + n)
-      } catch {
-        /* 忽略 */
-      }
-    }, 500)
   }
 
-  // ---------- 拖放 ----------
-  // 两步缺一不可：
-  //   1) registerFileDrop → 前端调用 window.runtime.OnFileDrop，
-  //      Wails 才会挂上 DOM 的 dragover/drop 监听（否则 Go 侧永远收不到）
-  //   2) 轮询 TakeDropPath → 从 Go 侧取走真实绝对路径（浏览器拿不到绝对路径）
-  React.useEffect(() => {
-    const off = registerFileDrop((paths) => {
-      // 注意：拖 .url 时 WebView2 会给出 ["", "", "C:\\...\\x.url"] 这种数组
-      // （前面带空串，字符串本身还可能带前导空格），直接取 paths[0] 会拿到空串
-      // 导致弹窗根本不出现。所以取「第一个非空且未 trim 前非空」的项。
-      const p = (paths || [])
-        .map((s) => (s ?? '').trim())
-        .find((s) => s.length > 0)
-      if (p) void resolveAndOpen(p)
-      else
-        try {
-          void window.go?.main?.App?.LogFromFrontend?.(
-            'drop',
-            '无有效路径: ' + JSON.stringify(paths),
-          )
-        } catch {
-          /* 忽略 */
-        }
-    })
+  const loadDiscover = React.useCallback(
+    async (tab: DiscoverTab) => {
+      setDiscLoading(true)
+      setDiscSelected({})
+      try {
+        const list = await api.discoverApps(tab)
+        setDiscItems(list || [])
+      } catch (e: any) {
+        notify('扫描失败', String(e?.message ?? e), 'error')
+      } finally {
+        setDiscLoading(false)
+      }
+    },
+    [notify],
+  )
 
-    const onDragOver = (e: DragEvent) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return
-      e.preventDefault()
-      e.dataTransfer.dropEffect = 'copy'
-      setDragOver(true)
-    }
-    const onDragLeave = (e: DragEvent) => {
-      if (e.relatedTarget === null) setDragOver(false)
-    }
-    const onDrop = (e: DragEvent) => {
-      // 必须阻止默认行为，否则 WebView 会尝试「打开」被拖入的文件
-      if (e.dataTransfer?.types?.includes('Files')) e.preventDefault()
-      setDragOver(false)
-    }
+  const openDiscover = (tab: DiscoverTab) => {
+    setDiscTab(tab)
+    setDiscQuery('')
+    setDiscOpen(true)
+    void loadDiscover(tab)
+  }
 
-    window.addEventListener('dragover', onDragOver, true)
-    window.addEventListener('dragleave', onDragLeave, true)
-    window.addEventListener('drop', onDrop, true)
-
-    return () => {
-      off()
-      window.removeEventListener('dragover', onDragOver, true)
-      window.removeEventListener('dragleave', onDragLeave, true)
-      window.removeEventListener('drop', onDrop, true)
+  const submitBatchDiscover = async () => {
+    const chosen = discItems.filter((it) => !it.already_added && discSelected[it.exe])
+    if (chosen.length === 0) return
+    setBusy('batch')
+    try {
+      const addedCount = await api.batchAddGames(
+        chosen.map((it) => ({
+          exe: it.exe,
+          display: it.suggested_display,
+          blog_name: it.title,
+          appid: it.appid || '',
+          source: it.source === 'steam' ? 'steam' : 'exe',
+        })),
+      )
+      await onChanged()
+      notify('批量导入完成', `已加入 ${addedCount} 款监控游戏（自动穿透启动器目录）`, 'success')
+      setDiscOpen(false)
+    } catch (e: any) {
+      notify('添加失败', String(e?.message ?? e), 'error')
+    } finally {
+      setBusy('')
     }
-  }, [resolveAndOpen])
+  }
 
-  // ---------- 提交添加 ----------
+  const handleToggleAutoSteam = async (checked: boolean) => {
+    setBusy('autosteam')
+    try {
+      const added = await api.setAutoAddSteam(checked)
+      await onChanged()
+      if (checked) {
+        notify(
+          '已开启自动导入 Steam 游戏',
+          added > 0 ? `本次新导入了 ${added} 款本地 Steam 游戏` : '后续新安装的 Steam 游戏将自动入库',
+          'success',
+        )
+      }
+    } catch (e: any) {
+      notify('设置失败', String(e?.message ?? e), 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
   const submitAdd = async () => {
     if (!add.exe) {
-      setAdd((a) => ({ ...a, error: '请先选择具体的主程序 exe' }))
+      setAdd((a) => ({ ...a, error: '请先选择游戏主程序 exe' }))
       return
     }
     const derr = checkDisplay(add.display)
@@ -269,13 +246,16 @@ export default function GamesPage({
     try {
       await api.addGame({
         exe: add.exe,
+        alt_exes: add.altExes,
+        watch_dir: add.enableDirTrack ? add.watchDir : '-',
         display: add.display.trim(),
+        blog_name: add.blogName.trim(),
         appid: add.appid,
         source: add.source || 'exe',
       })
       setAdd(emptyAdd)
       await onChanged()
-      notify('已添加', add.display.trim(), 'success')
+      notify('已加入监控库', add.blogName.trim() || add.display.trim(), 'success')
     } catch (e: any) {
       setAdd((a) => ({ ...a, error: String(e?.message ?? e) }))
     } finally {
@@ -283,45 +263,59 @@ export default function GamesPage({
     }
   }
 
-  // ---------- 改名 ----------
-  const openRename = (g: Game) => {
-    setRenameVal(g.display)
-    setRename(g)
-    // 确认弹窗真的渲染出来（排查界面问题用）
-    window.setTimeout(() => {
-      try {
-        const dlg = document.querySelectorAll('[role="dialog"]')
-        const inputs = document.querySelectorAll('[role="dialog"] input')
-        const first = inputs[0] as HTMLElement | undefined
-        const rect = first?.getBoundingClientRect()
-        void window.go?.main?.App?.LogFromFrontend?.(
-          'rename',
-          '改名弹窗已打开 dialogs=' +
-            dlg.length +
-            ' inputs=' +
-            inputs.length +
-            ' box=' +
-            (rect ? Math.round(rect.width) + 'x' + Math.round(rect.height) : 'none'),
-        )
-      } catch {
-        /* 忽略 */
-      }
-    }, 400)
+  const openEditor = (g: Game) => {
+    setEditing(g)
+    setEditOled(g.display)
+    setEditBlogName(g.blog_name || '')
+    setEditExe(g.exe)
+    setEditDirTrack(g.watch_dir !== '-')
+    setEditCandidates([])
   }
 
-  const submitRename = async () => {
-    if (!rename) return
-    const err = checkDisplay(renameVal)
+  const handleScanGameDirForEdit = async () => {
+    if (!editing) return
+    const targetDir =
+      editing.watch_dir && editing.watch_dir !== '-'
+        ? editing.watch_dir
+        : editing.exe.replace(/[\\/][^\\/]+$/, '')
+    if (!targetDir) return
+    setEditScanning(true)
+    try {
+      const cands = await api.scanFolderCandidates(targetDir)
+      setEditCandidates(cands || [])
+      if (!cands || cands.length === 0) {
+        notify('未发现其他候选程序', targetDir, 'info')
+      }
+    } catch (e: any) {
+      notify('扫描目录失败', String(e?.message ?? e), 'error')
+    } finally {
+      setEditScanning(false)
+    }
+  }
+
+  const submitEdit = async () => {
+    if (!editing) return
+    const err = checkDisplay(editOled)
     if (err) {
-      notify('显示名不合法', err, 'error')
+      notify('OLED 短名不合法', err, 'error')
       return
     }
-    setBusy(rename.id)
+    setBusy(editing.id)
     try {
-      await api.updateGame({ ...rename, display: renameVal.trim() })
-      setRename(null)
+      await api.updateGame({
+        ...editing,
+        exe: editExe.trim() || editing.exe,
+        display: editOled.trim(),
+        blog_name: editBlogName.trim(),
+        watch_dir: editDirTrack
+          ? editing.watch_dir && editing.watch_dir !== '-'
+            ? editing.watch_dir
+            : ''
+          : '-',
+      })
+      setEditing(null)
       await onChanged()
-      notify('已保存', renameVal.trim(), 'success')
+      notify('已保存修改', editBlogName.trim() || editOled.trim(), 'success')
     } catch (e: any) {
       notify('保存失败', String(e?.message ?? e), 'error')
     } finally {
@@ -329,12 +323,21 @@ export default function GamesPage({
     }
   }
 
-  const del = async (g: Game) => {
+  const toggleSyncBlog = async (g: Game, allow: boolean) => {
+    try {
+      await api.toggleGameBlogSync(g.id, allow)
+      await onChanged()
+    } catch (e: any) {
+      notify('操作失败', String(e?.message ?? e), 'error')
+    }
+  }
+
+  const delGame = async (g: Game) => {
     setBusy(g.id)
     try {
       await api.deleteGame(g.id)
       await onChanged()
-      notify('已移除', `${g.display}（历史统计保留）`, 'info')
+      notify('已移出监控', `${g.blog_name || g.display}（历史游玩统计仍保留）`, 'info')
     } catch (e: any) {
       notify('移除失败', String(e?.message ?? e), 'error')
     } finally {
@@ -344,338 +347,796 @@ export default function GamesPage({
 
   const runningId = React.useMemo(() => {
     if (!live?.running) return ''
-    const hit = games.find((g) => g.display === live.name)
-    return hit?.id ?? ''
+    return games.find((g) => g.display === live.name)?.id ?? ''
   }, [live, games])
 
-  // 同名进程计数：同一个引擎 exe 被多个游戏共用时，界面上要能看出
-  // 它们是靠「完整路径」区分的，否则用户会以为是重复添加。
-  const nameCount = React.useMemo(() => {
-    const m = new Map<string, number>()
-    for (const g of games) {
-      const k = (g.process || '').toLowerCase()
-      m.set(k, (m.get(k) || 0) + 1)
-    }
-    return m
-  }, [games])
+  const filteredGames = React.useMemo(() => {
+    const q = filterQ.trim().toLowerCase()
+    if (!q) return games
+    return games.filter(
+      (g) =>
+        g.display.toLowerCase().includes(q) ||
+        (g.blog_name || '').toLowerCase().includes(q) ||
+        g.process.toLowerCase().includes(q) ||
+        g.exe.toLowerCase().includes(q) ||
+        (g.watch_dir || '').toLowerCase().includes(q),
+    )
+  }, [games, filterQ])
 
-  const sameNameCount = (process: string) => nameCount.get((process || '').toLowerCase()) ?? 0
+  const filteredDisc = React.useMemo(() => {
+    const q = discQuery.trim().toLowerCase()
+    if (!q) return discItems
+    return discItems.filter(
+      (it) =>
+        it.title.toLowerCase().includes(q) ||
+        it.process.toLowerCase().includes(q) ||
+        it.exe.toLowerCase().includes(q),
+    )
+  }, [discItems, discQuery])
 
+  const selectedDiscCount = Object.values(discSelected).filter(Boolean).length
   const cands: ExeCandidate[] = add.result?.candidates ?? []
-  const renameErr = rename ? checkDisplay(renameVal) : ''
+  const editOledErr = editing ? checkDisplay(editOled) : ''
 
   return (
-    <div className={s.wrap}>
-      <div className={s.head}>
-        <div>
-          <Text size={500} weight="semibold" as="h2">
-            监控的程序
-          </Text>
-          <div>
-            <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-              OLED 显示「最后启动」的那个程序；没有程序运行时显示今日总时长
-            </Text>
-          </div>
-        </div>
-        <div className={s.actions}>
-          <Button appearance="primary" icon={<FolderOpen24Regular />} onClick={pickFile}>
-            选择程序…
-          </Button>
-        </div>
-      </div>
+    <div className="mi-page-inner">
+      <GlassTopAppBar
+        title={`游戏监控 (${games.length})`}
+        subtitle="进程级后台计时 · 自动穿透启动器与子目录 · ESP32 OLED 小屏实时推送"
+        actions={
+          <>
+            <button
+              type="button"
+              className="mi-btn sm primary"
+              onClick={() => openDiscover('running')}
+            >
+              <Icons.Plus size={15} />
+              <span>快速勾选添加</span>
+            </button>
+            <button
+              type="button"
+              className="mi-btn sm soft"
+              onClick={() => openDiscover('steam')}
+            >
+              <span>扫描 Steam</span>
+            </button>
+            <button type="button" className="mi-btn sm secondary" onClick={pickFolder}>
+              <Icons.FolderOpen size={15} />
+              <span>选游戏目录</span>
+            </button>
+            <button type="button" className="mi-btn sm secondary" onClick={pickFile}>
+              <span>选文件</span>
+            </button>
+          </>
+        }
+      />
 
-      {/* 拖放区 */}
-      <div className={`${s.dropZone} ${dragOver ? s.dropZoneActive : ''}`}>
-        <Add24Regular />
-        <Text weight="semibold">把程序或快捷方式拖到这里</Text>
-        <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-          支持 .exe、桌面快捷方式 .lnk、Steam 游戏快捷方式 .url
-        </Text>
-      </div>
+      {/* 自动导入 Steam + 拖放说明 + 搜索控制卡 */}
+      <MiuixCard padding={0} style={{ overflow: 'hidden' }}>
+        <SwitchPreference
+          title="自动导入本机已安装的 Steam 游戏"
+          summary="开启后自动扫描所有 Steam 游戏库，无需逐个手动添加"
+          checked={Boolean(config?.auto_add_steam)}
+          disabled={busy === 'autosteam'}
+          onChange={(checked) => void handleToggleAutoSteam(checked)}
+        />
 
-      {/* 列表 */}
-      {games.length === 0 ? (
-        <div className={s.empty}>
-          <Text size={400}>还没有添加任何程序</Text>
-          <div style={{ marginTop: 8 }}>
-            <Text size={200}>点「选择程序…」或直接把桌面快捷方式拖到上面</Text>
+        <div style={{ padding: '11px 16px 13px', borderTop: '1px solid var(--mi-divider)' }}>
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 13,
+              border: '1.5px dashed var(--mi-primary-border)',
+              background: 'var(--mi-primary-soft)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              marginBottom: games.length > 0 ? 10 : 0,
+            }}
+          >
+            <Icons.Sparkles size={18} color="var(--mi-primary)" style={{ flexShrink: 0 }} />
+            <div style={{ fontSize: 12.4, lineHeight: 1.45 }}>
+              <strong>支持直接把 `.exe`、桌面快捷方式（`.lnk / .url`）或「整个游戏文件夹」拖进窗口添加。</strong>
+              <span style={{ color: 'var(--mi-text-sec)', marginLeft: 4 }}>
+                即使添加的是启动器（Launcher），也会自动绑定游戏目录与派生子进程——后续用翻译器、Locale Emulator、Mod 加载器或直接启动游戏本体都能准确记录。
+              </span>
+            </div>
           </div>
+
+          {games.length > 0 ? (
+            <MiuixInput
+              value={filterQ}
+              onChange={setFilterQ}
+              icon={<Icons.Search size={16} />}
+              placeholder={`在 ${games.length} 款监控游戏中搜索名称、OLED 短名或目录…`}
+            />
+          ) : null}
         </div>
+      </MiuixCard>
+
+      {/* 游戏监控列表 */}
+      {filteredGames.length === 0 ? (
+        <MiuixCard padding={32}>
+          <div style={{ textAlign: 'center', color: 'var(--mi-text-muted)' }}>
+            <div style={{ fontSize: 14.5, fontWeight: 660, color: 'var(--mi-text-sec)' }}>
+              {games.length === 0 ? '还没有添加 OLED 监控游戏' : '没有匹配的监控游戏'}
+            </div>
+            <div style={{ fontSize: 12.3, marginTop: 6 }}>
+              点击右上角「快速勾选添加」、「选游戏目录」或直接拖入快捷方式即可导入
+            </div>
+          </div>
+        </MiuixCard>
       ) : (
-        <Table size="small" className={s.table}>
-          <TableHeader>
-            <TableRow>
-              <TableHeaderCell style={{ width: '26%' }}>显示名（OLED）</TableHeaderCell>
-              <TableHeaderCell style={{ width: '52%' }}>程序路径</TableHeaderCell>
-              <TableHeaderCell style={{ width: '10%' }}>来源</TableHeaderCell>
-              <TableHeaderCell style={{ width: '12%' }}>操作</TableHeaderCell>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {games.map((g) => (
-              <TableRow key={g.id}>
-                <TableCell>
-                  <TableCellLayout>
-                    <div className={s.nameCell}>
-                      <Text weight="semibold" size={400} className={s.nameText}>
-                        {g.display}
-                      </Text>
-                      {runningId === g.id ? (
-                        <Badge appearance="filled" color="success" size="small">
-                          运行中
-                        </Badge>
-                      ) : null}
-                      <Tooltip content="修改显示名" relationship="label">
-                        <Button
-                          size="small"
-                          appearance="subtle"
-                          icon={<Edit24Regular />}
-                          onClick={() => openRename(g)}
-                        />
-                      </Tooltip>
-                    </div>
-                  </TableCellLayout>
-                </TableCell>
-                <TableCell>
-                  <TableCellLayout>
-                    <div className={s.path}>{g.exe}</div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                      <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                        进程 {g.process}
-                      </Text>
-                      {sameNameCount(g.process) > 1 ? (
-                        <Tooltip
-                          content="多个程序共用这个引擎进程名，靠完整路径区分，互不影响"
-                          relationship="description"
-                        >
-                          <Badge appearance="tint" size="small" color="warning">
-                            同名 ×{sameNameCount(g.process)}
-                          </Badge>
-                        </Tooltip>
-                      ) : null}
-                    </div>
-                  </TableCellLayout>
-                </TableCell>
-                <TableCell>
-                  <Badge appearance="tint" size="small">
-                    {g.appid ? 'Steam' : g.source || 'exe'}
-                  </Badge>
-                </TableCell>
-                <TableCell>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    <Tooltip content="打开所在文件夹" relationship="label">
-                      <Button
-                        size="small"
-                        appearance="subtle"
-                        icon={<Open24Regular />}
-                        onClick={() => api.openGameFolder(g.exe)}
-                      />
-                    </Tooltip>
-                    <Tooltip content="移除" relationship="label">
-                      <Button
-                        size="small"
-                        appearance="subtle"
-                        icon={<Delete24Regular />}
-                        disabled={busy === g.id}
-                        onClick={() => del(g)}
-                      />
-                    </Tooltip>
-                  </div>
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      )}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {filteredGames.map((g) => {
+            const isRun = runningId === g.id
+            const allowBlog = g.sync_blog !== false
+            const dirTracked = Boolean(g.watch_dir && g.watch_dir !== '-')
+            const altCount = g.alt_exes?.length || 0
 
-      {/* 添加确认对话框 */}
-      <Dialog
-        open={add.open}
-        onOpenChange={(_, d) => {
-          if (!d.open) setAdd(emptyAdd)
-        }}
-      >
-        <DialogSurface style={{ maxWidth: 720 }}>
-          <DialogBody>
-            <DialogTitle>添加程序</DialogTitle>
-            <DialogContent>
-              {add.loading ? (
-                <div style={{ display: 'flex', gap: 12, alignItems: 'center', padding: 24 }}>
-                  <Spinner size="tiny" /> <Text>正在解析…</Text>
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                  {add.result?.steam ? (
+            return (
+              <MiuixCard
+                key={g.id}
+                padding="12px 15px"
+                style={
+                  isRun
+                    ? {
+                        borderColor: 'rgba(16, 185, 129, 0.48)',
+                        background: 'var(--mi-surface)',
+                      }
+                    : undefined
+                }
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 13 }}>
+                  <AppIconAvatar
+                    icon={g.icon}
+                    name={g.blog_name || g.display}
+                    size={42}
+                    radius={11}
+                  />
+
+                  <div style={{ flex: 1, minWidth: 0 }}>
                     <div
                       style={{
-                        padding: '12px 14px',
-                        borderRadius: 8,
-                        background: tokens.colorNeutralBackground2,
-                        border: `1px solid ${tokens.colorNeutralStroke2}`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 7,
+                        flexWrap: 'wrap',
                       }}
                     >
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <Badge appearance="filled" color="brand" size="small">
-                          Steam
-                        </Badge>
-                        <Text weight="semibold">{add.steamName || '未知游戏'}</Text>
-                        <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                          appid {add.appid}
-                        </Text>
-                      </div>
-                      <div className={s.path} style={{ marginTop: 4 }}>
-                        {add.result.steam.fullpath || '未找到安装目录'}
-                      </div>
+                      <span
+                        style={{
+                          fontSize: 14.5,
+                          fontWeight: 700,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {g.blog_name || g.display}
+                      </span>
+
+                      <span
+                        style={{
+                          fontSize: 10.8,
+                          padding: '1.5px 7px',
+                          borderRadius: 6,
+                          background: 'var(--mi-secondary)',
+                          color: 'var(--mi-text-sec)',
+                          fontWeight: 650,
+                          fontFamily: 'ui-monospace, Consolas, monospace',
+                        }}
+                      >
+                        OLED: {g.display}
+                      </span>
+
+                      {g.appid ? (
+                        <span
+                          style={{
+                            fontSize: 10.8,
+                            padding: '1.5px 7px',
+                            borderRadius: 6,
+                            background: 'var(--mi-primary-soft)',
+                            color: 'var(--mi-primary)',
+                            fontWeight: 650,
+                          }}
+                        >
+                          Steam #{g.appid}
+                        </span>
+                      ) : null}
+
+                      {dirTracked ? (
+                        <span
+                          style={{
+                            fontSize: 10.8,
+                            padding: '1.5px 7px',
+                            borderRadius: 6,
+                            background: 'rgba(139, 92, 246, 0.14)',
+                            color: '#8B5CF6',
+                            fontWeight: 650,
+                          }}
+                          title={`已开启目录穿透追踪：${g.watch_dir}`}
+                        >
+                          目录穿透{altCount > 0 ? ` +${altCount}` : ''}
+                        </span>
+                      ) : altCount > 0 ? (
+                        <span
+                          style={{
+                            fontSize: 10.8,
+                            padding: '1.5px 7px',
+                            borderRadius: 6,
+                            background: 'rgba(139, 92, 246, 0.14)',
+                            color: '#8B5CF6',
+                            fontWeight: 650,
+                          }}
+                        >
+                          +{altCount} 关联进程
+                        </span>
+                      ) : null}
+
+                      {isRun ? (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            padding: '2px 8px',
+                            borderRadius: 999,
+                            background: 'rgba(16, 185, 129, 0.16)',
+                            color: '#10B981',
+                            fontWeight: 720,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          运行中 · {fmtHMS(live?.up || 0)}
+                        </span>
+                      ) : null}
                     </div>
-                  ) : null}
 
-                  {add.result?.message ? (
-                    <Text size={200} style={{ color: tokens.colorNeutralForeground2 }}>
-                      {add.result.message}
-                    </Text>
-                  ) : null}
-
-                  {/* 候选 exe 列表（含图标与体积） */}
-                  {cands.length > 1 ? (
-                    <div>
-                      <Divider style={{ marginBottom: 10 }}>
-                        <Text size={200}>选择主程序</Text>
-                      </Divider>
-                      <div style={{ maxHeight: 300, overflowY: 'auto' }}>
-                        {cands.map((c) => (
-                          <div
-                            key={c.path}
-                            className={`${s.candRow} ${add.exe === c.path ? s.candRowSel : ''}`}
-                            onClick={() => setAdd((a) => ({ ...a, exe: c.path }))}
-                          >
-                            {c.icon ? (
-                              <img className={s.candIcon} src={c.icon} alt="" />
-                            ) : (
-                              <div className={s.candIcon} />
-                            )}
-                            <div className={s.candMeta}>
-                              <div className={s.candName}>{c.name}</div>
-                              <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                                {c.sizetext} · {c.reason}
-                              </Text>
-                            </div>
-                            {c.preferred ? (
-                              <Badge appearance="tint" color="success" size="small">
-                                推荐
-                              </Badge>
-                            ) : null}
-                            {add.exe === c.path ? <Checkmark24Regular /> : null}
-                          </div>
-                        ))}
-                      </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--mi-text-muted)',
+                        marginTop: 3,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                      title={g.exe}
+                    >
+                      {g.process} · {dirTracked ? `监控目录: ${g.watch_dir}` : g.exe}
                     </div>
-                  ) : null}
+                  </div>
 
-                  <Field
-                    label="程序文件"
-                    validationMessage={add.exe ? undefined : '请选择或手动指定主程序 exe'}
-                    validationState={add.exe ? 'none' : 'warning'}
-                  >
-                    <Input
-                      value={add.exe}
-                      onChange={(_, d) => setAdd((a) => ({ ...a, exe: d.value }))}
-                      placeholder="C:\Games\Game\game.exe"
-                    />
-                  </Field>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                    <div
+                      style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                      title={allowBlog ? '允许同步到博客' : '仅本地 OLED 与本地统计'}
+                    >
+                      <span style={{ fontSize: 11.8, color: 'var(--mi-text-muted)' }}>博客</span>
+                      <MiuixSwitch
+                        checked={allowBlog}
+                        onChange={(checked) => void toggleSyncBlog(g, checked)}
+                      />
+                    </div>
 
-                  <Field
-                    label="显示名（OLED 上显示，纯英文，最多 16 字符）"
-                    validationState={checkDisplay(add.display) ? 'error' : 'none'}
-                    validationMessage={checkDisplay(add.display) || undefined}
-                  >
-                    <Input
-                      value={add.display}
-                      maxLength={DISPLAY_MAX + 8}
-                      onChange={(_, d) => setAdd((a) => ({ ...a, display: d.value }))}
-                      contentAfter={
-                        <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                          {add.display.length}/{DISPLAY_MAX}
-                        </Text>
-                      }
-                    />
-                  </Field>
+                    <button
+                      type="button"
+                      className="mi-glass-icon-btn"
+                      style={{ width: 33, height: 33 }}
+                      onClick={() => openEditor(g)}
+                      title="修改名称或重选真实主程序"
+                    >
+                      <Icons.Edit size={15} />
+                    </button>
 
-                  {add.error ? (
-                    <Text style={{ color: tokens.colorPaletteRedForeground1 }}>{add.error}</Text>
-                  ) : null}
+                    <button
+                      type="button"
+                      className="mi-glass-icon-btn"
+                      style={{ width: 33, height: 33 }}
+                      onClick={() => void api.openGameFolder(g.exe)}
+                      title="打开所在文件夹"
+                    >
+                      <Icons.FolderOpen size={15} />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="mi-glass-icon-btn"
+                      style={{ width: 33, height: 33 }}
+                      disabled={busy === g.id}
+                      onClick={() => void delGame(g)}
+                      title="移出 OLED 监控列表"
+                    >
+                      <Icons.Trash size={15} />
+                    </button>
+                  </div>
                 </div>
-              )}
-            </DialogContent>
-            <DialogActions>
-              <Button appearance="secondary" onClick={() => setAdd(emptyAdd)}>
-                取消
-              </Button>
-              <Button
-                appearance="primary"
-                disabled={add.loading || !add.exe || !!checkDisplay(add.display)}
-                onClick={submitAdd}
-              >
-                {busy === 'add' ? '添加中…' : '添加'}
-              </Button>
-            </DialogActions>
-          </DialogBody>
-        </DialogSurface>
-      </Dialog>
+              </MiuixCard>
+            )
+          })}
+        </div>
+      )}
 
-      {/* ===================== 改名弹窗 ===================== */}
-      <Dialog
-        open={!!rename}
-        onOpenChange={(_, d) => {
-          if (!d.open) setRename(null)
-        }}
+      {/* ===================== 1. 快速发现与批量导入弹窗 ===================== */}
+      <GlassDialog
+        open={discOpen}
+        title="快速选择本机游戏或程序"
+        maxWidth={680}
+        onClose={() => setDiscOpen(false)}
+        footer={
+          <>
+            <button type="button" className="mi-btn secondary" onClick={() => setDiscOpen(false)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="mi-btn primary"
+              disabled={selectedDiscCount === 0 || busy === 'batch'}
+              onClick={submitBatchDiscover}
+            >
+              {busy === 'batch' ? '导入中…' : `一键导入所选 (${selectedDiscCount})`}
+            </button>
+          </>
+        }
       >
-        <DialogSurface style={{ maxWidth: 460 }}>
-          <DialogBody>
-            <DialogTitle>修改显示名</DialogTitle>
-            <DialogContent>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                  OLED 一行只有 16 个字符宽，且字库为 ASCII，所以只能是纯英文且不超过 16 字符。
-                </Text>
-                <Field
-                  label="显示名"
-                  validationState={renameErr ? 'error' : 'none'}
-                  validationMessage={renameErr || undefined}
-                >
-                  <Input
-                    value={renameVal}
-                    autoFocus
-                    maxLength={DISPLAY_MAX + 8}
-                    onChange={(_, d) => setRenameVal(d.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !renameErr) submitRename()
-                      if (e.key === 'Escape') setRename(null)
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+          <TabRowWithContour
+            tabs={['正在运行', '本机 Steam 游戏', '已安装桌面程序']}
+            selectedIndex={discTab === 'running' ? 0 : discTab === 'steam' ? 1 : 2}
+            onSelect={(idx) => {
+              const next: DiscoverTab = idx === 0 ? 'running' : idx === 1 ? 'steam' : 'installed'
+              setDiscTab(next)
+              void loadDiscover(next)
+            }}
+          />
+
+          <div style={{ display: 'flex', gap: 8 }}>
+            <MiuixInput
+              value={discQuery}
+              onChange={setDiscQuery}
+              icon={<Icons.Search size={16} />}
+              placeholder="按名称或 exe 筛选…"
+              style={{ flex: 1 }}
+            />
+            <button
+              type="button"
+              className="mi-btn sm secondary"
+              onClick={() => {
+                const next: Record<string, boolean> = {}
+                for (const it of filteredDisc) {
+                  if (!it.already_added) next[it.exe] = true
+                }
+                setDiscSelected(next)
+              }}
+            >
+              全选未添加
+            </button>
+            <button
+              type="button"
+              className="mi-btn sm secondary"
+              onClick={() => setDiscSelected({})}
+            >
+              清空
+            </button>
+          </div>
+
+          {discLoading ? (
+            <div style={{ padding: 28, textAlign: 'center', color: 'var(--mi-text-muted)' }}>
+              正在扫描程序与图标…
+            </div>
+          ) : filteredDisc.length === 0 ? (
+            <div style={{ padding: 28, textAlign: 'center', color: 'var(--mi-text-muted)' }}>
+              未找到匹配程序
+            </div>
+          ) : (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                maxHeight: 360,
+                overflowY: 'auto',
+              }}
+            >
+              {filteredDisc.map((it) => {
+                const checked = Boolean(discSelected[it.exe])
+                return (
+                  <div
+                    key={it.exe}
+                    onClick={() => {
+                      if (it.already_added) return
+                      setDiscSelected((prev) => ({ ...prev, [it.exe]: !checked }))
                     }}
-                    contentAfter={
-                      <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                        {renameVal.length}/{DISPLAY_MAX}
-                      </Text>
-                    }
-                  />
-                </Field>
-                {rename ? <div className={s.path}>{rename.exe}</div> : null}
-              </div>
-            </DialogContent>
-            <DialogActions>
-              <Button appearance="secondary" onClick={() => setRename(null)}>
-                取消
-              </Button>
-              <Button
-                appearance="primary"
-                disabled={!!renameErr || busy === rename?.id}
-                onClick={submitRename}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 11,
+                      padding: '9px 12px',
+                      borderRadius: 12,
+                      border: checked
+                        ? '1.5px solid var(--mi-primary)'
+                        : '1px solid var(--mi-border)',
+                      background: checked ? 'var(--mi-primary-soft)' : 'var(--mi-secondary)',
+                      opacity: it.already_added ? 0.55 : 1,
+                      cursor: it.already_added ? 'default' : 'pointer',
+                    }}
+                  >
+                    <AppIconAvatar icon={it.icon} name={it.title} size={34} radius={8} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span
+                          style={{
+                            fontWeight: 660,
+                            fontSize: 13.5,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {it.title}
+                        </span>
+                        {it.appid ? (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              padding: '1px 6px',
+                              borderRadius: 5,
+                              background: 'var(--mi-primary-soft)',
+                              color: 'var(--mi-primary)',
+                            }}
+                          >
+                            Steam #{it.appid}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11.2,
+                          color: 'var(--mi-text-muted)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {it.process} · OLED: {it.suggested_display}
+                      </div>
+                    </div>
+
+                    {it.already_added ? (
+                      <span style={{ fontSize: 11.5, color: 'var(--mi-text-muted)' }}>已添加</span>
+                    ) : checked ? (
+                      <Icons.Check size={17} color="var(--mi-primary)" />
+                    ) : null}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </GlassDialog>
+
+      {/* ===================== 2. 添加游戏 / 启动器智能穿透确认弹窗 ===================== */}
+      <GlassDialog
+        open={add.open}
+        title="添加监控游戏"
+        maxWidth={580}
+        onClose={() => setAdd(emptyAdd)}
+        footer={
+          <>
+            <button type="button" className="mi-btn secondary" onClick={() => setAdd(emptyAdd)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="mi-btn primary"
+              disabled={add.loading || !add.exe || Boolean(checkDisplay(add.display))}
+              onClick={submitAdd}
+            >
+              {busy === 'add' ? '添加中…' : '确认添加'}
+            </button>
+          </>
+        }
+      >
+        {add.loading ? (
+          <div style={{ padding: 24, textAlign: 'center', color: 'var(--mi-text-muted)' }}>
+            正在解析目标与扫描游戏目录候选主程序…
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {add.message ? (
+              <div
+                style={{
+                  padding: '10px 13px',
+                  borderRadius: 11,
+                  background: 'var(--mi-primary-soft)',
+                  color: 'var(--mi-text)',
+                  fontSize: 12.4,
+                  lineHeight: 1.45,
+                }}
               >
-                保存
-              </Button>
-            </DialogActions>
-          </DialogBody>
-        </DialogSurface>
-      </Dialog>
+                {add.message}
+              </div>
+            ) : null}
+
+            {cands.length > 1 ? (
+              <div>
+                <div
+                  style={{
+                    fontSize: 12.2,
+                    fontWeight: 680,
+                    color: 'var(--mi-text-sec)',
+                    marginBottom: 6,
+                  }}
+                >
+                  发现目录内有 {cands.length} 个可执行文件，已为你优先推荐真实游戏本体：
+                </div>
+                <div
+                  style={{
+                    maxHeight: 210,
+                    overflowY: 'auto',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  {cands.map((c) => {
+                    const sel = add.exe === c.path
+                    return (
+                      <div
+                        key={c.path}
+                        onClick={() => setAdd((a) => ({ ...a, exe: c.path }))}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          padding: '8px 11px',
+                          borderRadius: 11,
+                          border: sel
+                            ? '1.5px solid var(--mi-primary)'
+                            : '1px solid var(--mi-border)',
+                          background: sel ? 'var(--mi-primary-soft)' : 'var(--mi-secondary)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <AppIconAvatar icon={c.icon} name={c.name} size={30} radius={7} />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 13, fontWeight: 660 }}>{c.name}</div>
+                          <div
+                            style={{
+                              fontSize: 11.2,
+                              color: 'var(--mi-text-muted)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {c.sizetext} · {c.reason}
+                          </div>
+                        </div>
+                        {c.preferred ? (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              padding: '1.5px 6px',
+                              borderRadius: 6,
+                              background: 'rgba(16, 185, 129, 0.16)',
+                              color: '#10B981',
+                              fontWeight: 680,
+                            }}
+                          >
+                            推荐本体
+                          </span>
+                        ) : null}
+                        {sel ? <Icons.Check size={16} color="var(--mi-primary)" /> : null}
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            <div>
+              <div style={{ fontSize: 12, color: 'var(--mi-text-muted)', marginBottom: 4 }}>
+                主程序路径
+              </div>
+              <MiuixInput
+                value={add.exe}
+                onChange={(v) => setAdd((a) => ({ ...a, exe: v }))}
+                placeholder="D:\Games\MyGame\Game.exe"
+              />
+            </div>
+
+            {add.watchDir ? (
+              <MiuixCard padding={0}>
+                <SwitchPreference
+                  title="启用游戏目录智能穿透追踪（强烈推荐）"
+                  summary={`自动匹配 ${add.watchDir} 下实际运行的游戏进程（解决启动器秒退或绕过启动器直启）`}
+                  checked={add.enableDirTrack}
+                  onChange={(v) => setAdd((a) => ({ ...a, enableDirTrack: v }))}
+                />
+              </MiuixCard>
+            ) : null}
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: 10 }}>
+              <div>
+                <div style={{ fontSize: 12, color: 'var(--mi-text-muted)', marginBottom: 4 }}>
+                  OLED 英文短名（纯 ASCII ≤16 字符）
+                </div>
+                <MiuixInput
+                  value={add.display}
+                  maxLength={DISPLAY_MAX + 6}
+                  onChange={(v) => setAdd((a) => ({ ...a, display: v }))}
+                  rightSlot={
+                    <span style={{ fontSize: 11, color: 'var(--mi-text-muted)' }}>
+                      {add.display.length}/{DISPLAY_MAX}
+                    </span>
+                  }
+                />
+                {checkDisplay(add.display) ? (
+                  <div style={{ fontSize: 11.5, color: '#EF4444', marginTop: 3 }}>
+                    {checkDisplay(add.display)}
+                  </div>
+                ) : null}
+              </div>
+
+              <div>
+                <div style={{ fontSize: 12, color: 'var(--mi-text-muted)', marginBottom: 4 }}>
+                  友好名称 / 博客展示名（支持中文完整名）
+                </div>
+                <MiuixInput
+                  value={add.blogName}
+                  onChange={(v) => setAdd((a) => ({ ...a, blogName: v }))}
+                  placeholder="例如：鸣潮 / Ever17"
+                />
+              </div>
+            </div>
+
+            {add.error ? (
+              <div style={{ fontSize: 12.2, color: '#EF4444' }}>{add.error}</div>
+            ) : null}
+          </div>
+        )}
+      </GlassDialog>
+
+      {/* ===================== 3. 编辑监控游戏 & 穿透启动器重绑弹窗 ===================== */}
+      <GlassDialog
+        open={Boolean(editing)}
+        title={`编辑监控项 · ${editing?.blog_name || editing?.display || ''}`}
+        maxWidth={540}
+        onClose={() => setEditing(null)}
+        footer={
+          <>
+            <button type="button" className="mi-btn secondary" onClick={() => setEditing(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="mi-btn primary"
+              disabled={Boolean(editOledErr) || busy === editing?.id}
+              onClick={submitEdit}
+            >
+              保存修改
+            </button>
+          </>
+        }
+      >
+        {editing ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: 10 }}>
+              <div>
+                <div style={{ fontSize: 12, color: 'var(--mi-text-muted)', marginBottom: 4 }}>
+                  OLED 英文短名（≤16 ASCII）
+                </div>
+                <MiuixInput
+                  value={editOled}
+                  maxLength={DISPLAY_MAX + 6}
+                  onChange={setEditOled}
+                  rightSlot={
+                    <span style={{ fontSize: 11, color: 'var(--mi-text-muted)' }}>
+                      {editOled.length}/{DISPLAY_MAX}
+                    </span>
+                  }
+                />
+                {editOledErr ? (
+                  <div style={{ fontSize: 11.5, color: '#EF4444', marginTop: 3 }}>{editOledErr}</div>
+                ) : null}
+              </div>
+
+              <div>
+                <div style={{ fontSize: 12, color: 'var(--mi-text-muted)', marginBottom: 4 }}>
+                  友好名称 / 博客展示名
+                </div>
+                <MiuixInput
+                  value={editBlogName}
+                  onChange={setEditBlogName}
+                  placeholder="留空则使用 OLED 短名"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 4,
+                }}
+              >
+                <span style={{ fontSize: 12, color: 'var(--mi-text-muted)' }}>
+                  绑定主程序（若原为启动器，可点右侧自动扫描切换为真实游戏本体）
+                </span>
+                <button
+                  type="button"
+                  className="mi-btn sm soft"
+                  disabled={editScanning}
+                  onClick={handleScanGameDirForEdit}
+                >
+                  {editScanning ? '扫描中…' : '扫描同目录真实主程序'}
+                </button>
+              </div>
+              <MiuixInput value={editExe} onChange={setEditExe} />
+            </div>
+
+            {editCandidates.length > 0 ? (
+              <div
+                style={{
+                  maxHeight: 185,
+                  overflowY: 'auto',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 5,
+                }}
+              >
+                {editCandidates.map((c) => {
+                  const sel = editExe.toLowerCase() === c.path.toLowerCase()
+                  return (
+                    <div
+                      key={c.path}
+                      onClick={() => setEditExe(c.path)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 9,
+                        padding: '7px 10px',
+                        borderRadius: 10,
+                        border: sel
+                          ? '1.5px solid var(--mi-primary)'
+                          : '1px solid var(--mi-border)',
+                        background: sel ? 'var(--mi-primary-soft)' : 'var(--mi-secondary)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <AppIconAvatar icon={c.icon} name={c.name} size={28} radius={6} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12.6, fontWeight: 660 }}>{c.name}</div>
+                        <div style={{ fontSize: 11, color: 'var(--mi-text-muted)' }}>
+                          {c.sizetext} · {c.reason}
+                        </div>
+                      </div>
+                      {sel ? <Icons.Check size={15} color="var(--mi-primary)" /> : null}
+                    </div>
+                  )
+                })}
+              </div>
+            ) : null}
+
+            <MiuixCard padding={0}>
+              <SwitchPreference
+                title="启用游戏目录智能穿透追踪"
+                summary="即使不通过原启动器运行（如直启子目录 Shipping.exe / Locale Emulator / Mod加载器）也自动识别"
+                checked={editDirTrack}
+                onChange={setEditDirTrack}
+              />
+            </MiuixCard>
+
+            {editing.alt_exes && editing.alt_exes.length > 0 ? (
+              <div style={{ fontSize: 11.5, color: 'var(--mi-text-muted)', lineHeight: 1.45 }}>
+                已关联额外进程：{editing.alt_exes.join(' ； ')}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </GlassDialog>
     </div>
   )
 }
